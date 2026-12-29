@@ -22,7 +22,8 @@ import shutil
 import time
 from pathlib import Path
 
-from config import PROJECT_DIR, ROOT_DIR as WIKI_ROOT
+from config import PROJECT_DIR
+from config import ROOT_DIR as WIKI_ROOT
 
 SERVICE_PREFIXES = {
     "compile": "You are a knowledge compiler",

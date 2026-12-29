@@ -14,7 +14,7 @@ def main() -> int:
     try:
         compiled = load_compiled_daily()
         current = {path.name: file_hash(path) for path in list_raw_files()}
-    except Exception as exc:
+    except (OSError, ValueError, AttributeError) as exc:
         print(f"Freshness check technical failure: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
 

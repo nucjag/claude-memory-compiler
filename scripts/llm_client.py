@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import tomllib
@@ -12,6 +13,7 @@ from typing import Any
 from config import CLAUDE_MODEL, ROOT_DIR
 
 DEFAULT_CODEX_MODEL = "gpt-5.6-sol"
+logger = logging.getLogger(__name__)
 
 def isolated_session_options(stderr_lines: list[str]) -> dict[str, Any]:
     """Options that keep a service session from loading hooks/MCP or leaving a transcript.
@@ -227,6 +229,7 @@ async def run_text_with_fallback(
                     _run_codex(prompt, cwd, writable=False), timeout=_codex_timeout_s(timeout_s),
                 )
         except Exception as exc:
+            logger.debug("LLM provider %s failed", provider, exc_info=True)
             last_error = LLMResult(
                 ok=False,
                 provider=provider,
@@ -246,7 +249,6 @@ async def run_compile_with_fallback(
     openai_model: str | None,
 ) -> LLMResult:
     order = _provider_order(provider_order)
-    timeout_seconds = _timeout_s(timeout_s)
     openai_model_value = openai_model or os.environ.get("LLM_OPENAI_MODEL", "gpt-5.4")
     last_error = LLMResult(ok=False, provider="local", error_type="LLM_UNAVAILABLE", error="all providers failed")
 
@@ -324,6 +326,7 @@ Return ONLY valid JSON (no markdown fences), schema:
                     _run_codex(codex_prompt, root_dir, writable=True), timeout=_codex_timeout_s(timeout_s),
                 )
         except Exception as exc:
+            logger.debug("LLM provider %s failed", provider, exc_info=True)
             last_error = LLMResult(
                 ok=False,
                 provider=provider,

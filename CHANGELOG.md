@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- PreCompact and SessionEnd process new conversation text in 30,000-character parts.
+  Per-session checkpoints replace the last-30-message window and time-based
+  suppression for transcript flushes. Codex progress commentary is excluded.
+  The first resume of an older session can reprocess previously summarized messages.
+- Recover a completed daily write after an interruption between append and checkpoint.
+- Clean up Ruff findings across the CLI scripts and log provider failures at debug level.
+
 ## 2026-10-17
 
 ### Changed

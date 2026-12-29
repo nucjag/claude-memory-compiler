@@ -1,8 +1,8 @@
 """Path constants and configuration for the personal knowledge base."""
 
 import os
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 # ── Paths ──────────────────────────────────────────────────────────────

@@ -13,18 +13,19 @@ from __future__ import annotations
 
 # Recursion prevention: set before any Claude session can start
 import os
+
 os.environ.setdefault("CLAUDE_INVOKED_BY", "memory_compiler")
 
 import argparse
 import asyncio
+import logging
 import sys
-import traceback
 
 from config import KNOWLEDGE_DIR, PROJECT_DIR, REPORTS_DIR, now_iso, today_iso
 from llm_client import run_text_with_fallback
 from utils import (
-    enforce_backlinks,
     count_inbound_links,
+    enforce_backlinks,
     extract_wikilinks,
     file_hash,
     get_article_word_count,
@@ -39,6 +40,7 @@ from utils import (
 )
 
 ROOT_DIR = PROJECT_DIR
+logger = logging.getLogger(__name__)
 
 
 def check_broken_links() -> list[dict]:
@@ -220,7 +222,7 @@ Do NOT output anything else - no preamble, no explanation, just the formatted li
     if "NO_ISSUES" not in response:
         for line in response.strip().split("\n"):
             line = line.strip()
-            if line.startswith("CONTRADICTION:") or line.startswith("INCONSISTENCY:"):
+            if line.startswith(("CONTRADICTION:", "INCONSISTENCY:")):
                 issues.append({
                     "severity": "warning",
                     "check": "contradiction",
@@ -360,9 +362,9 @@ def main():
 
 
 if __name__ == "__main__":
+    logging.basicConfig(format="%(message)s")
     try:
-        exit(main())
-    except Exception as exc:
-        print(f"Lint technical failure: {type(exc).__name__}: {exc}", file=sys.stderr)
-        traceback.print_exc(file=sys.stderr)
-        exit(2)
+        sys.exit(main())
+    except Exception:
+        logger.exception("Lint technical failure")
+        sys.exit(2)

@@ -45,12 +45,32 @@ Conversation -> SessionEnd/PreCompact hooks -> flush.py extracts knowledge
 ```
 
 - **Hooks** capture conversations automatically (session end + pre-compaction safety net)
-- **flush.py** calls the Claude Agent SDK to decide what's worth saving, and, only with `CLAUDE_WIKI_AUTO_COMPILE=1`, triggers end-of-day compilation after 6 PM
+- **flush.py** asks the configured provider what to save from each new part of the conversation, and, only with `CLAUDE_WIKI_AUTO_COMPILE=1`, triggers end-of-day compilation after 6 PM
 - **compile.py** turns daily logs into organized concept articles with cross-references (triggered automatically or run manually)
 - **query.py** answers questions using index-guided retrieval (no RAG needed at personal scale)
 - **lint.py** runs 7 health checks (broken links, orphans, contradictions, staleness)
 - `lint.py` exit codes: `0` no errors (warnings are non-blocking), `1` wiki lint errors, `2` technical execution failure.
 - Successful daily compilations are recorded by content hash in the tracked `.wiki/knowledge/compiled-daily.json` manifest; `wiki-memory freshness` checks that every current daily file matches it.
+
+### Long sessions and resume
+
+PreCompact and SessionEnd start a background worker. It reads new user and assistant
+messages in order, skips Codex progress commentary and tool output, and sends up to
+30,000 characters of conversation per request. A long session can trigger several
+requests. Each successful part advances a local cursor for that session. After a
+provider failure the next hook retries from the last saved part, provided the
+transcript is still available. There is no periodic scan.
+
+Keep `.runtime/flush-cursors/` under the wiki root when resuming sessions. The first
+hook for a session without a cursor reads its available transcript from the beginning.
+Resuming a pre-upgrade session can therefore summarize older material again.
+Closed sessions are not automatically imported.
+
+If the worker stops after writing a daily entry, the next worker checks the
+pending write against the daily file before advancing its cursor. Keep the
+runtime state together with the daily logs. A malformed cursor stops processing
+for that session. Restore the cursor from a known good backup, or move it aside
+to replay the transcript from the beginning and check for duplicate summaries.
 
 ## Key Commands
 

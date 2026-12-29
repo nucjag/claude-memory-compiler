@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import os
 import re
 import sys
@@ -31,6 +32,7 @@ from utils import (
 )
 
 ROOT_DIR = PROJECT_DIR
+logger = logging.getLogger(__name__)
 
 
 def _codex_timeout() -> int:
@@ -217,8 +219,9 @@ the selected wiki articles below.
                             answer += block.text
                 elif isinstance(message, ResultMessage):
                     cost = message.total_cost_usd or 0.0
-    except Exception as e:
-        answer = f"Error querying knowledge base: {e}"
+    except Exception as exc:
+        logger.debug("Knowledge base answer generation failed", exc_info=True)
+        answer = f"Error querying knowledge base: {exc}"
 
     # Update state
     state = load_state()

@@ -350,37 +350,27 @@ Commands use simple relative paths from the project root. Empty `matcher` catche
 - Claude sees the knowledge base index at the start of every session
 - Max context: 20,000 characters
 
-**`session-end.py`** (SessionEnd)
-- Reads hook input from stdin (JSON with `session_id`, `transcript_path`, `cwd`)
-- Copies the raw JSONL transcript to a temp file (no parsing in the hook - keeps it fast)
-- Spawns `flush.py` as a fully detached background process
-- Recursion guard: exits immediately if `CLAUDE_INVOKED_BY` env var is set
+**SessionEnd and PreCompact**
 
-**`pre-compact.py`** (PreCompact)
-- Same architecture as session-end.py
-- Fires before Claude Code auto-compacts the context window
-- Guards against empty `transcript_path` (known Claude Code bug #13668)
-- Critical for long sessions: captures context before summarization discards it
-
-**Why both PreCompact and SessionEnd?** Long-running sessions may trigger multiple auto-compactions before you close the session. Without PreCompact, intermediate context is lost to summarization before SessionEnd ever fires.
+Both hooks pass the session ID and JSONL transcript path to the same background
+worker. They skip missing transcripts and service sessions marked by
+`CLAUDE_INVOKED_BY`. PreCompact saves intermediate work during long conversations.
+SessionEnd picks up remaining messages, including work after a resume.
 
 ### Background Flush Process (`flush.py`)
 
-Spawned by both hooks as a fully detached background process:
-- **Windows:** `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS` flags
-- **Mac/Linux:** `start_new_session=True`
+1. Run `scripts/flush.py --transcript <path.jsonl> <session_id>` with the project's
+   wiki root. The transcript must remain readable while the worker runs.
+2. Serialize workers for the same session and read from its saved cursor.
+3. Keep user and assistant text, excluding service prompts, Codex commentary and tool
+   output. Split the conversation into parts of at most 30,000 characters.
+4. Ask the configured provider to summarize each part. Save the result in the daily
+   log and checkpoint each success, including `FLUSH_OK`. A failed part stays pending
+   for the next invocation.
+5. End-of-day compilation remains opt-in through `CLAUDE_WIKI_AUTO_COMPILE=1`.
 
-This ensures flush.py survives after Claude Code's hook process exits.
-
-**What flush.py does:**
-1. Sets `CLAUDE_INVOKED_BY=memory_flush` env var (prevents recursive hook firing)
-2. Reads the pre-extracted conversation context from the temp `.md` file
-3. Skips if context is empty or if same session was flushed within 60 seconds (deduplication)
-4. Calls Claude Agent SDK (`query()` with `allowed_tools=[]`, `max_turns=2`)
-5. Claude decides what's worth saving - returns structured bullet points or `FLUSH_OK`
-6. Appends result to `daily/YYYY-MM-DD.md`
-7. Cleans up temp context file
-8. **End-of-day auto-compilation (opt-in, `CLAUDE_WIKI_AUTO_COMPILE=1`; off by default):** If it's past 6 PM local time (`COMPILE_AFTER_HOUR = 18`) and today's daily log has changed since its last compilation (hash comparison against `state.json`), spawns `compile.py` as another detached background process. This means compilation happens automatically once a day without needing a cron job or manual trigger.
+The legacy `scripts/flush.py <context.md> <session_id>` command accepts a prepared
+Markdown file.
 
 ### JSONL Transcript Format
 
@@ -476,9 +466,9 @@ Reports saved to `reports/lint-YYYY-MM-DD.md`.
 - `last_lint` - timestamp of most recent lint
 - `total_cost` - cumulative API cost
 
-`scripts/last-flush.json` tracks flush deduplication (session_id + timestamp).
-
-Both are gitignored and regenerated automatically.
+The wiki root's `.runtime/flush-cursors/` holds per-session transcript checkpoints.
+A missing cursor causes a read from the beginning, including for sessions first
+resumed after upgrading from timestamp-based deduplication.
 
 ---
 
@@ -503,7 +493,7 @@ No API key needed - uses Claude Code's built-in credentials at `~/.claude/.crede
 | Query (with file-back) | ~$0.25-0.40 |
 | Full lint (with contradictions) | ~$0.15-0.25 |
 | Structural lint only | $0.00 |
-| Memory flush (per session) | ~$0.02-0.05 |
+| Memory flush | Varies by provider and number of conversation parts |
 
 ---
 

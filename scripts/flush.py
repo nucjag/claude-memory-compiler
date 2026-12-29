@@ -1,11 +1,7 @@
-"""
-Memory flush agent - extracts important knowledge from conversation context.
-
-Spawned by session-end.py or pre-compact.py as a background process. Reads
-pre-extracted conversation context from a .md file, uses the Claude Agent SDK
-to decide what's worth saving, and appends the result to today's daily log.
+"""Extract knowledge from new transcript messages or a legacy Markdown context file.
 
 Usage:
+    uv run python flush.py --transcript <transcript.jsonl> <session_id>
     uv run python flush.py <context_file.md> <session_id>
 """
 
@@ -13,18 +9,25 @@ from __future__ import annotations
 
 # Recursion prevention: set this BEFORE any imports that might trigger Claude
 import os
+
 os.environ["CLAUDE_INVOKED_BY"] = "memory_flush"
 
 import asyncio
 import json
 import logging
+import re
 import sys
 import time
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-PROJECT_DIR = Path(os.environ.get("CLAUDE_PROJECT_ROOT", Path(__file__).resolve().parents[4])).resolve()
+from transcript import chunks, cursor_state, file_lock, write_json
+
+PROJECT_DIR = Path(
+    os.environ.get("CLAUDE_PROJECT_ROOT", Path(__file__).resolve().parents[4])
+).resolve()
 DEFAULT_ROOT = PROJECT_DIR / ".wiki"
 root_env = os.environ.get("CLAUDE_WIKI_ROOT", "")
 if root_env:
@@ -41,11 +44,14 @@ SCRIPTS_DIR = COMPILER_DIR / "scripts"
 STATE_DIR = ROOT / ".runtime"
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 STATE_FILE = STATE_DIR / "last-flush.json"
+CURSOR_DIR = STATE_DIR / "flush-cursors"
+DAILY_PENDING_FILE = STATE_DIR / "daily-pending.json"
 LOG_FILE = STATE_DIR / "flush.log"
 
 # Set up file-based logging so we can verify the background process ran.
 # The parent process sends stdout/stderr to DEVNULL (to avoid the inherited
 # file handle bug on Windows), so this is our only observability channel.
+logger = logging.getLogger(__name__)
 logging.basicConfig(
     filename=str(LOG_FILE),
     level=logging.INFO,
@@ -67,23 +73,66 @@ def save_flush_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
 
 
-def append_to_daily_log(content: str, section: str = "Session") -> None:
-    """Append content to today's daily log."""
+def _recover_daily_append() -> bool:
+    """Finish a previous append before allowing any writer to reuse its file offset."""
+    if not DAILY_PENDING_FILE.exists():
+        return False
+
+    pending = json.loads(DAILY_PENDING_FILE.read_text(encoding="utf-8"))
+    daily_name = pending["daily"]
+    cursor_name = pending["cursor"]
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.md", daily_name) or not re.fullmatch(
+        r"[0-9a-f]{64}\.json", cursor_name
+    ):
+        raise ValueError("Invalid daily append recovery paths")
+
+    try:
+        with (DAILY_DIR / daily_name).open("rb") as stream:
+            stream.seek(pending["offset"])
+            entry = stream.read(pending["length"])
+    except FileNotFoundError:
+        entry = b""
+    appended = len(entry) == pending["length"] and sha256(entry).hexdigest() == pending["hash"]
+    if appended:
+        write_json(CURSOR_DIR / cursor_name, pending["position"])
+    DAILY_PENDING_FILE.unlink()
+    return appended
+
+
+def append_to_daily_log(
+    content: str,
+    section: str = "Session",
+    cursor_update: tuple[Path, dict[str, int | str]] | None = None,
+) -> None:
+    """Append content to today's daily log while holding the daily lock."""
     today = datetime.now(ZoneInfo(TIMEZONE))
-    log_path = DAILY_DIR / f"{today.strftime('%Y-%m-%d')}.md"
+    date = today.strftime("%Y-%m-%d")
+    log_path = DAILY_DIR / f"{date}.md"
+    entry = f"### {section} ({today:%H:%M})\n\n{content}\n\n"
 
-    if not log_path.exists():
-        DAILY_DIR.mkdir(parents=True, exist_ok=True)
-        log_path.write_text(
-            f"# Daily Log: {today.strftime('%Y-%m-%d')}\n\n## Sessions\n\n## Memory Maintenance\n\n",
-            encoding="utf-8",
+    DAILY_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        offset = log_path.stat().st_size
+    except FileNotFoundError:
+        offset = 0
+    if offset == 0:
+        entry = f"# Daily Log: {date}\n\n## Sessions\n\n## Memory Maintenance\n\n{entry}"
+    data = entry.replace("\n", os.linesep).encode("utf-8")
+    if cursor_update is not None:
+        cursor, position = cursor_update
+        write_json(
+            DAILY_PENDING_FILE,
+            {
+                "daily": log_path.name,
+                "offset": offset,
+                "length": len(data),
+                "hash": sha256(data).hexdigest(),
+                "cursor": cursor.name,
+                "position": position,
+            },
         )
-
-    time_str = today.strftime("%H:%M")
-    entry = f"### {section} ({time_str})\n\n{content}\n\n"
-
-    with open(log_path, "a", encoding="utf-8") as f:
-        f.write(entry)
+    with log_path.open("ab") as stream:
+        stream.write(data)
 
 
 async def run_flush(context: str) -> str:
@@ -125,6 +174,7 @@ respond with exactly: FLUSH_OK
 {context}"""
 
     from llm_client import run_text_with_fallback
+
     try:
         result = await run_text_with_fallback(
             prompt=prompt,
@@ -138,8 +188,7 @@ respond with exactly: FLUSH_OK
             return result.text
         return f"FLUSH_ERROR: {result.error_type}: {result.error}"
     except Exception as e:
-        import traceback
-        logging.error("LLM error: %s\n%s", e, traceback.format_exc())
+        logger.exception("LLM error")
         return f"FLUSH_ERROR: {type(e).__name__}: {e}"
 
 
@@ -169,7 +218,6 @@ def maybe_trigger_compilation() -> None:
             ingested = compile_state.get("ingested", {})
             if today_log in ingested:
                 # Already compiled today - check if the log has changed since
-                from hashlib import sha256
                 log_path = DAILY_DIR / today_log
                 if log_path.exists():
                     current_hash = sha256(log_path.read_bytes()).hexdigest()[:16]
@@ -182,7 +230,7 @@ def maybe_trigger_compilation() -> None:
     if not compile_script.exists():
         return
 
-    logging.info("End-of-day compilation triggered (after %d:00)", COMPILE_AFTER_HOUR)
+    logger.info("End-of-day compilation triggered (after %d:00)", COMPILE_AFTER_HOUR)
 
     cmd = ["uv", "run", "--directory", str(COMPILER_DIR), "python", str(compile_script)]
 
@@ -193,62 +241,101 @@ def maybe_trigger_compilation() -> None:
         kwargs["start_new_session"] = True
 
     try:
-        log_handle = open(str(STATE_DIR / "compile.log"), "a")
-        _sp.Popen(cmd, stdout=log_handle, stderr=_sp.STDOUT, cwd=str(PROJECT_DIR), **kwargs)
-    except Exception as e:
-        logging.error("Failed to spawn compile.py: %s", e)
+        with (STATE_DIR / "compile.log").open("a") as log_handle:
+            _sp.Popen(cmd, stdout=log_handle, stderr=_sp.STDOUT, cwd=str(PROJECT_DIR), **kwargs)
+    except OSError as e:
+        logger.error("Failed to spawn compile.py: %s", e)
+
+
+def _save_context(
+    context: str, session_id: str, cursor_update: tuple[Path, dict[str, int | str]] | None = None,
+) -> bool:
+    logger.info("Flushing session %s: %d chars", session_id, len(context))
+    response = asyncio.run(run_flush(context)).strip()
+    if not response or response.startswith("FLUSH_ERROR"):
+        logger.error("Flush failed for session %s: %s", session_id, response or "empty response")
+        return False
+
+    if response == "FLUSH_OK":
+        entry, section = "FLUSH_OK - Nothing worth saving from this session", "Memory Flush"
+    else:
+        entry, section = response, "Session"
+
+    # The pending append and its cursor belong to the same daily lock.
+    with file_lock(STATE_DIR / "daily.lock"):
+        _recover_daily_append()
+        append_to_daily_log(entry, section, cursor_update)
+        if cursor_update is not None:
+            cursor, position = cursor_update
+            write_json(cursor, position)
+            DAILY_PENDING_FILE.unlink()
+    logger.info("Result: saved to daily log (%d chars)", len(response))
+    return True
+
+
+def flush_transcript(path: Path, session_id: str) -> bool:
+    """Commit each chunk independently. Failed chunks remain available in the JSONL."""
+    CURSOR_DIR.mkdir(parents=True, exist_ok=True)
+    cursor = CURSOR_DIR / (sha256(session_id.encode()).hexdigest() + ".json")
+    with file_lock(cursor.with_suffix(".lock")), path.open("rb") as source:
+        with file_lock(STATE_DIR / "daily.lock"):
+            saved = _recover_daily_append()
+        for context, offset, chars in chunks(source, cursor):
+            position = cursor_state(source, offset, chars)
+            if context:
+                if not _save_context(context, session_id, (cursor, position)):
+                    return False
+                saved = True
+            else:
+                write_json(cursor, position)
+    if saved:
+        logger.info("Flush complete for session %s", session_id)
+        maybe_trigger_compilation()
+    return True
 
 
 def main():
+    if sys.argv[1:2] == ["--transcript"]:
+        if len(sys.argv) != 4:
+            sys.exit("Usage: flush.py --transcript <transcript.jsonl> <session_id>")
+        try:
+            if not flush_transcript(Path(sys.argv[2]), sys.argv[3]):
+                sys.exit(1)
+        except Exception:
+            logger.exception("Transcript flush failed for session %s", sys.argv[3])
+            sys.exit(1)
+        return
+
     if len(sys.argv) < 3:
-        logging.error("Usage: %s <context_file.md> <session_id>", sys.argv[0])
+        logger.error("Usage: %s <context_file.md> <session_id>", sys.argv[0])
         sys.exit(1)
 
     context_file = Path(sys.argv[1])
     session_id = sys.argv[2]
 
-    logging.info("flush.py started for session %s, context: %s", session_id, context_file)
+    logger.info("flush.py started for session %s, context: %s", session_id, context_file)
 
     if not context_file.exists():
-        logging.error("Context file not found: %s", context_file)
+        logger.error("Context file not found: %s", context_file)
         return
 
     # Deduplication: skip if same session was flushed within 60 seconds
     state = load_flush_state()
-    if (
-        state.get("session_id") == session_id
-        and time.time() - state.get("timestamp", 0) < 60
-    ):
-        logging.info("Skipping duplicate flush for session %s", session_id)
+    if state.get("session_id") == session_id and time.time() - state.get("timestamp", 0) < 60:
+        logger.info("Skipping duplicate flush for session %s", session_id)
         context_file.unlink(missing_ok=True)
         return
 
     # Read pre-extracted context
     context = context_file.read_text(encoding="utf-8").strip()
     if not context:
-        logging.info("Context file is empty, skipping")
+        logger.info("Context file is empty, skipping")
         context_file.unlink(missing_ok=True)
         return
 
-    logging.info("Flushing session %s: %d chars", session_id, len(context))
-
-    # Run the LLM extraction
-    response = asyncio.run(run_flush(context))
-
-    # Append to daily log
-    if response.strip() == "FLUSH_OK":
-        logging.info("Result: FLUSH_OK")
-        append_to_daily_log(
-            "FLUSH_OK - Nothing worth saving from this session", "Memory Flush"
-        )
-    elif response.startswith("FLUSH_ERROR"):
-        logging.error("Result: %s", response)
-        append_to_daily_log(response, "Memory Flush")
+    if not _save_context(context, session_id):
         # Preserve the source so a failed provider call can be retried.
         return
-    else:
-        logging.info("Result: saved to daily log (%d chars)", len(response))
-        append_to_daily_log(response, "Session")
 
     # Update dedup state
     save_flush_state({"session_id": session_id, "timestamp": time.time()})
@@ -260,7 +347,7 @@ def main():
     # log hasn't been compiled yet, trigger compile.py in the background.
     maybe_trigger_compilation()
 
-    logging.info("Flush complete for session %s", session_id)
+    logger.info("Flush complete for session %s", session_id)
 
 
 if __name__ == "__main__":

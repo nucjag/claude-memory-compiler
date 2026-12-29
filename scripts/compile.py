@@ -15,6 +15,7 @@ from __future__ import annotations
 
 # Recursion prevention: set before any Claude session can start
 import os
+
 os.environ.setdefault("CLAUDE_INVOKED_BY", "memory_compiler")
 
 import argparse
@@ -23,22 +24,30 @@ import hashlib
 import sys
 from pathlib import Path
 
-from config import AGENTS_FILE, CONCEPTS_DIR, CONNECTIONS_DIR, DAILY_DIR, KNOWLEDGE_DIR, PROJECT_DIR, now_iso
+from config import (
+    AGENTS_FILE,
+    CONCEPTS_DIR,
+    CONNECTIONS_DIR,
+    DAILY_DIR,
+    KNOWLEDGE_DIR,
+    PROJECT_DIR,
+    now_iso,
+)
 from llm_client import run_compile_with_fallback
 from utils import (
-    enforce_backlinks,
-    file_hash,
-    load_compiled_daily,
-    list_raw_files,
-    list_wiki_articles,
-    load_state,
     build_grounding_corpus,
     changed_articles,
+    enforce_backlinks,
+    file_hash,
     find_ungrounded_identifiers,
+    list_raw_files,
+    list_wiki_articles,
+    load_compiled_daily,
+    load_state,
     read_log_text,
     read_wiki_index,
-    save_state,
     save_compiled_daily,
+    save_state,
     select_related_articles,
     snapshot_knowledge,
     verify_compile,

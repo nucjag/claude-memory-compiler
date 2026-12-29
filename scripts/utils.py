@@ -8,9 +8,9 @@ import subprocess
 from pathlib import Path
 
 from config import (
+    COMPILED_DAILY_FILE,
     CONCEPTS_DIR,
     CONNECTIONS_DIR,
-    COMPILED_DAILY_FILE,
     DAILY_DIR,
     INDEX_FILE,
     KNOWLEDGE_DIR,
@@ -18,7 +18,6 @@ from config import (
     QA_DIR,
     STATE_FILE,
 )
-
 
 # ── State management ──────────────────────────────────────────────────
 
@@ -368,7 +367,7 @@ def verify_compile(before: dict[str, str], before_log: str, log_name: str) -> tu
 # ── Grounding check: identifiers in articles must exist in the sources ─
 
 _BACKTICK_RE = re.compile(r"`([^`\n]{3,80})`")
-_FENCE_RE = re.compile(r"```[^\n]*\n(.*?)```", re.S)
+_FENCE_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
 _UPPER_SNAKE_RE = re.compile(r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b")
 _ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9]*_[A-Z0-9_]+$")
 _FLAG_RE = re.compile(r"^--[a-z][a-z0-9-]+$")
