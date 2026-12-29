@@ -10,7 +10,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
+
+if TYPE_CHECKING:
+    from _hashlib import HASH
 
 logger = logging.getLogger(__name__)
 MAX_CONTEXT_CHARS = 30_000
@@ -76,44 +79,43 @@ def _message(entry: dict) -> tuple[str, str] | None:
     return f"**{msg['role'].title()}:** ", content.strip()
 
 
-def _anchor(source: BinaryIO, offset: int) -> str:
-    """Detect a truncated or replaced transcript without hashing its entire history."""
-    saved = source.tell()
-    start = max(0, offset - 256)
-    source.seek(start)
-    digest = sha256(source.read(offset - start)).hexdigest()
-    source.seek(saved)
-    return digest
+def _resume(source: BinaryIO, cursor: Path) -> tuple[HASH, int, bytes]:
+    """Validate the saved prefix and return its running hash and any partial message."""
+    source.seek(0)
+    if not cursor.exists():
+        return sha256(), 0, b""
 
+    state = json.loads(cursor.read_text(encoding="utf-8"))
+    offset = state["offset"]
+    prefix_hash = state.get("prefix_hash")
+    if prefix_hash is None:
+        if offset > 256:
+            logger.info("Legacy cursor covers only the last 256 bytes, restarting the transcript")
+            return sha256(), 0, b""
+        # For shorter prefixes the old anchor already covered all processed bytes.
+        prefix_hash = state["anchor"]
 
-def _resume(source: BinaryIO, cursor: Path) -> int:
-    """Seek to the first unprocessed line and return the character offset within it."""
-    if cursor.exists():
-        state = json.loads(cursor.read_text(encoding="utf-8"))
-        offset = state["offset"]
-        if offset <= os.fstat(source.fileno()).st_size and state["anchor"] == _anchor(
-            source, offset
-        ):
-            source.seek(offset)
-            if not state["chars"]:
-                return 0
+    if 0 <= offset <= os.fstat(source.fileno()).st_size:
+        digest = sha256()
+        remaining = offset
+        while remaining:
+            block = source.read(min(remaining, 1024 * 1024))
+            if not block:
+                break
+            digest.update(block)
+            remaining -= len(block)
+
+        if not remaining and digest.hexdigest() == prefix_hash:
+            chars = state["chars"]
+            if not chars:
+                return digest, 0, b""
             line = source.readline()
-            source.seek(offset)
             if sha256(line).hexdigest() == state["line_hash"]:
-                return state["chars"]
-        logger.warning("Transcript changed, restarting from the beginning")
-        source.seek(0)
-    return 0
+                return digest, chars, line
 
-
-def cursor_state(source: BinaryIO, offset: int, chars: int) -> dict[str, int | str]:
-    state = {"offset": offset, "chars": chars, "anchor": _anchor(source, offset)}
-    if chars:
-        saved = source.tell()
-        source.seek(offset)
-        state["line_hash"] = sha256(source.readline()).hexdigest()
-        source.seek(saved)
-    return state
+    logger.warning("Transcript changed, restarting from the beginning")
+    source.seek(0)
+    return sha256(), 0, b""
 
 
 def write_json(path: Path, state: dict) -> None:
@@ -122,13 +124,14 @@ def write_json(path: Path, state: dict) -> None:
     temporary.replace(path)
 
 
-def chunks(source: BinaryIO, cursor: Path) -> Iterator[tuple[str, int, int]]:
-    """Yield context, next byte position, and character position within an oversized turn."""
-    chars = _resume(source, cursor)
+def chunks(source: BinaryIO, cursor: Path) -> Iterator[tuple[str, dict[str, int | str]]]:
+    """Yield context and its checkpoint, hashing new records as they are read."""
+    digest, chars, resumed_line = _resume(source, cursor)
     context = ""
     while True:
-        start = source.tell()
-        line = source.readline()
+        start = source.tell() - len(resumed_line)
+        line = resumed_line or source.readline()
+        resumed_line = b""
         if not line:
             break
         try:
@@ -138,20 +141,28 @@ def chunks(source: BinaryIO, cursor: Path) -> Iterator[tuple[str, int, int]]:
                 # The writer may still be appending the last JSON record.
                 break
             logger.warning("Skipping malformed JSONL at byte %d", start)
-            continue
+            entry = None
         message = _message(entry) if isinstance(entry, dict) else None
         if not message:
+            digest.update(line)
             continue
         label, text = message
         room = MAX_CONTEXT_CHARS - len(label)
         if context and len(context) + 2 + len(text) > room:
-            yield context, start, 0
+            yield context, {"offset": start, "chars": 0, "prefix_hash": digest.hexdigest()}
             context = ""
-        while len(text) - chars > room:
-            end = chars + room
-            yield label + text[chars:end], start, end
-            chars = end
+        if len(text) - chars > room:
+            position = {
+                "offset": start,
+                "prefix_hash": digest.hexdigest(),
+                "line_hash": sha256(line).hexdigest(),
+            }
+            while len(text) - chars > room:
+                end = chars + room
+                yield label + text[chars:end], {**position, "chars": end}
+                chars = end
         context += ("\n\n" if context else "") + label + text[chars:]
         chars = 0
+        digest.update(line)
     # An empty chunk lets the caller checkpoint ignored records without invoking the LLM.
-    yield context, start, 0
+    yield context, {"offset": start, "chars": 0, "prefix_hash": digest.hexdigest()}

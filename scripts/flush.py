@@ -1,6 +1,7 @@
-"""Extract knowledge from new transcript messages or a legacy Markdown context file.
+"""Save transcript knowledge or a prepared Markdown entry to the daily log.
 
 Usage:
+    uv run python flush.py --append-daily < summary.md
     uv run python flush.py --transcript <transcript.jsonl> <session_id>
     uv run python flush.py <context_file.md> <session_id>
 """
@@ -16,14 +17,17 @@ import asyncio
 import json
 import logging
 import re
+import shutil
+import stat
 import sys
 import time
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from transcript import chunks, cursor_state, file_lock, write_json
+from transcript import chunks, file_lock, write_json
 
 PROJECT_DIR = Path(
     os.environ.get("CLAUDE_PROJECT_ROOT", Path(__file__).resolve().parents[4])
@@ -86,24 +90,45 @@ def _recover_daily_append() -> bool:
     ):
         raise ValueError("Invalid daily append recovery paths")
 
+    offset = pending["offset"]
+    length = pending["length"]
+    if offset < 0 or length <= 0:
+        raise ValueError("Invalid daily append recovery byte range")
+    replacement = pending.get("replacement")
+    entry = b""
     try:
         with (DAILY_DIR / daily_name).open("rb") as stream:
-            stream.seek(pending["offset"])
-            entry = stream.read(pending["length"])
+            current = os.fstat(stream.fileno())
+            if replacement is None or replacement == [current.st_dev, current.st_ino]:
+                stream.seek(offset)
+                entry = stream.read(length)
     except FileNotFoundError:
-        entry = b""
-    appended = len(entry) == pending["length"] and sha256(entry).hexdigest() == pending["hash"]
+        pass
+    appended = len(entry) == length and sha256(entry).hexdigest() == pending["hash"]
     if appended:
         write_json(CURSOR_DIR / cursor_name, pending["position"])
+    elif replacement is None and entry:
+        raise ValueError(
+            f"Unverified older flush append in {daily_name} at byte {offset}; "
+            "inspect the daily log and repair the interrupted write before retrying"
+        )
     DAILY_PENDING_FILE.unlink()
     return appended
+
+
+def _daily_version(path: Path) -> tuple[int, int, int, int, int, int] | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_mtime_ns, info.st_ctime_ns
 
 
 def append_to_daily_log(
     content: str,
     section: str = "Session",
     cursor_update: tuple[Path, dict[str, int | str]] | None = None,
-) -> None:
+) -> Path:
     """Append content to today's daily log while holding the daily lock."""
     today = datetime.now(ZoneInfo(TIMEZONE))
     date = today.strftime("%Y-%m-%d")
@@ -111,28 +136,41 @@ def append_to_daily_log(
     entry = f"### {section} ({today:%H:%M})\n\n{content}\n\n"
 
     DAILY_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        offset = log_path.stat().st_size
-    except FileNotFoundError:
-        offset = 0
+    original = _daily_version(log_path)
+    offset = original[2] if original is not None else 0
     if offset == 0:
         entry = f"# Daily Log: {date}\n\n## Sessions\n\n## Memory Maintenance\n\n{entry}"
     data = entry.replace("\n", os.linesep).encode("utf-8")
-    if cursor_update is not None:
-        cursor, position = cursor_update
-        write_json(
-            DAILY_PENDING_FILE,
-            {
-                "daily": log_path.name,
-                "offset": offset,
-                "length": len(data),
-                "hash": sha256(data).hexdigest(),
-                "cursor": cursor.name,
-                "position": position,
-            },
-        )
-    with log_path.open("ab") as stream:
-        stream.write(data)
+
+    temporary = log_path.with_name(f".{log_path.name}.{uuid4().hex}.tmp")
+    try:
+        with temporary.open("xb") as output:
+            temporary.chmod(stat.S_IMODE(original[3]) if original is not None else 0o600)
+            if original is not None:
+                with log_path.open("rb") as source:
+                    shutil.copyfileobj(source, output)
+            output.write(data)
+        if cursor_update is not None:
+            cursor, position = cursor_update
+            staged = temporary.stat()
+            write_json(
+                DAILY_PENDING_FILE,
+                {
+                    "daily": log_path.name,
+                    "offset": offset,
+                    "length": len(data),
+                    "hash": sha256(data).hexdigest(),
+                    "cursor": cursor.name,
+                    "position": position,
+                    "replacement": [staged.st_dev, staged.st_ino],
+                },
+            )
+        if _daily_version(log_path) != original:
+            raise OSError(f"Daily log changed during flush: {log_path}")
+        temporary.replace(log_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return log_path
 
 
 async def run_flush(context: str) -> str:
@@ -248,7 +286,9 @@ def maybe_trigger_compilation() -> None:
 
 
 def _save_context(
-    context: str, session_id: str, cursor_update: tuple[Path, dict[str, int | str]] | None = None,
+    context: str,
+    session_id: str,
+    cursor_update: tuple[Path, dict[str, int | str]] | None = None,
 ) -> bool:
     logger.info("Flushing session %s: %d chars", session_id, len(context))
     response = asyncio.run(run_flush(context)).strip()
@@ -280,8 +320,7 @@ def flush_transcript(path: Path, session_id: str) -> bool:
     with file_lock(cursor.with_suffix(".lock")), path.open("rb") as source:
         with file_lock(STATE_DIR / "daily.lock"):
             saved = _recover_daily_append()
-        for context, offset, chars in chunks(source, cursor):
-            position = cursor_state(source, offset, chars)
+        for context, position in chunks(source, cursor):
             if context:
                 if not _save_context(context, session_id, (cursor, position)):
                     return False
@@ -295,6 +334,22 @@ def flush_transcript(path: Path, session_id: str) -> bool:
 
 
 def main():
+    if sys.argv[1:2] == ["--append-daily"]:
+        if len(sys.argv) != 2:
+            sys.exit("Usage: flush.py --append-daily < summary.md")
+        try:
+            content = sys.stdin.buffer.read().decode("utf-8").replace("\r\n", "\n").rstrip("\n")
+            if not content.strip():
+                sys.exit("Daily append requires nonempty Markdown on stdin")
+            with file_lock(STATE_DIR / "daily.lock"):
+                _recover_daily_append()
+                path = append_to_daily_log(content, "Wrap-up")
+        except Exception as exc:
+            logger.exception("Daily append failed")
+            sys.exit(f"Daily append failed: {exc}")
+        sys.stdout.buffer.write(f"{path}\n".encode())
+        return
+
     if sys.argv[1:2] == ["--transcript"]:
         if len(sys.argv) != 4:
             sys.exit("Usage: flush.py --transcript <transcript.jsonl> <session_id>")

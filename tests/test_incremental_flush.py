@@ -3,9 +3,13 @@
 import importlib.util
 import io
 import json
+import os
+import stat
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from hashlib import sha256
 from pathlib import Path
 from threading import Barrier
 
@@ -235,19 +239,239 @@ def test_failed_append_then_identical_summary_from_another_session(flush, tmp_pa
         return "FLUSH_OK"
 
     flush.run_flush = trivial
-    original_open = Path.open
+    replace = Path.replace
 
-    def fail_append(path, mode="r", *args, **kwargs):
-        if path.suffix == ".md" and "a" in mode:
-            raise OSError("write blocked")
-        return original_open(path, mode, *args, **kwargs)
+    def fail_replace(source, target):
+        if target.parent == flush.DAILY_DIR:
+            raise OSError("replace blocked")
+        return replace(source, target)
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "open", fail_append)
-        with pytest.raises(OSError, match="write blocked"):
+        patch.setattr(Path, "replace", fail_replace)
+        with pytest.raises(OSError, match="replace blocked"):
             flush.flush_transcript(first, "one")
+    assert flush.DAILY_PENDING_FILE.exists()
 
     flush.flush_transcript(second, "two")
     flush.flush_transcript(first, "one")
     daily = "".join(p.read_text() for p in (tmp_path / "daily").glob("*.md"))
     assert daily.count("FLUSH_OK") == 2
+
+
+def test_partial_utf8_daily_write_leaves_original_intact(flush, tmp_path, monkeypatch):
+    path = tmp_path / "session.jsonl"
+    append(path, codex("user", "previous message"))
+    assert flush.flush_transcript(path, "session")
+    daily = next(flush.DAILY_DIR.glob("*.md"))
+    original = daily.read_bytes()
+    daily.chmod(0o640)
+    mode = stat.S_IMODE(daily.stat().st_mode)
+    append(path, codex("user", "new message"))
+
+    async def summarize(context):
+        flush.calls.append(context)
+        return "Журнал"
+
+    flush.run_flush = summarize
+    open_path = Path.open
+
+    def interrupted_open(file, mode="r", *args, **kwargs):
+        stream = open_path(file, mode, *args, **kwargs)
+        if file.parent == flush.DAILY_DIR and mode == "xb":
+            write = stream.write
+
+            def interrupted_write(data):
+                if b"\xd0\x96" in data:
+                    write(data[: data.index(b"\xd0\x96") + 1])
+                    raise OSError("interrupted within a UTF-8 character")
+                return write(data)
+
+            stream.write = interrupted_write
+        return stream
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", interrupted_open)
+        with pytest.raises(OSError, match="interrupted within"):
+            flush.flush_transcript(path, "session")
+    assert daily.read_bytes() == original
+    assert original.decode("utf-8")
+    assert list(flush.DAILY_DIR.iterdir()) == [daily]
+
+    assert flush.flush_transcript(path, "session")
+    assert flush.flush_transcript(path, "session")
+    assert daily.read_text(encoding="utf-8").count("Журнал") == 1
+    assert stat.S_IMODE(daily.stat().st_mode) == mode
+    assert flush.calls[1:] == ["**User:** new message"] * 2
+
+
+def test_daily_flush_preserves_concurrent_external_append(flush, tmp_path, monkeypatch):
+    path = tmp_path / "session.jsonl"
+    append(path, codex("user", "first message"))
+    assert flush.flush_transcript(path, "session")
+    daily = next(flush.DAILY_DIR.glob("*.md"))
+    original = daily.read_bytes()
+    external = f"## External addition{os.linesep}".encode()
+    append(path, codex("user", "new message"))
+    write_json = flush.write_json
+
+    def add_external_entry(target, state):
+        write_json(target, state)
+        if target == flush.DAILY_PENDING_FILE:
+            with daily.open("ab") as stream:
+                stream.write(external)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(flush, "write_json", add_external_entry)
+        with pytest.raises(OSError, match="Daily log changed"):
+            flush.flush_transcript(path, "session")
+    assert daily.read_bytes() == original + external
+
+    assert flush.flush_transcript(path, "session")
+    assert flush.flush_transcript(path, "session")
+    assert daily.read_bytes().startswith(original + external)
+    assert daily.read_text(encoding="utf-8").count("Summary 3") == 1
+    assert flush.calls[1:] == ["**User:** new message"] * 2
+
+
+def test_older_corrupted_daily_append_requires_manual_repair(flush, tmp_path):
+    path = tmp_path / "session.jsonl"
+    append(path, codex("user", "first message"))
+    assert flush.flush_transcript(path, "session")
+    daily = next(flush.DAILY_DIR.glob("*.md"))
+    cursor = next(flush.CURSOR_DIR.glob("*.json"))
+    original = daily.read_bytes()
+    original_position = cursor.read_text(encoding="utf-8")
+    append(path, codex("user", "pending message"))
+    old_entry = "### Session (13:33)\n\nЖурнал\n\n".encode()
+    partial = old_entry[: old_entry.index(b"\xd0\x96") + 1]
+    daily.write_bytes(original + partial)
+    flush.write_json(
+        flush.DAILY_PENDING_FILE,
+        {
+            "daily": daily.name,
+            "offset": len(original),
+            "length": len(old_entry),
+            "hash": sha256(old_entry).hexdigest(),
+            "cursor": cursor.name,
+            "position": {"offset": path.stat().st_size, "chars": 0, "anchor": "wrong"},
+        },
+    )
+
+    with pytest.raises(ValueError, match="repair the interrupted write"):
+        flush.flush_transcript(path, "session")
+    assert daily.read_bytes() == original + partial
+    assert cursor.read_text(encoding="utf-8") == original_position
+    assert flush.DAILY_PENDING_FILE.exists()
+    assert flush.calls == ["**User:** first message"]
+
+    daily.write_bytes(original)
+    assert flush.flush_transcript(path, "session")
+    assert flush.flush_transcript(path, "session")
+    assert flush.calls[1:] == ["**User:** pending message"]
+    assert daily.read_text(encoding="utf-8").count("Summary 2") == 1
+
+
+def daily_append_command():
+    return [sys.executable, str(ROOT / "scripts/flush.py"), "--append-daily"]
+
+
+def test_append_daily_cli_saves_utf8_markdown(flush, monkeypatch, tmp_path):
+    wiki = tmp_path / "Вики проекта"
+    monkeypatch.setenv("CLAUDE_WIKI_ROOT", str(wiki))
+    monkeypatch.setenv("PYTHONIOENCODING", "ascii")
+    result = subprocess.run(
+        daily_append_command(),
+        input="**Итоги Story**\r\n\r\n    indented example\r\n".encode(),
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+    daily = Path(result.stdout.decode().strip())
+    assert daily.parent == wiki / "daily"
+    content = daily.read_text(encoding="utf-8")
+    assert content.count("### Wrap-up (") == 1
+    assert "**Итоги Story**\n\n    indented example" in content
+
+
+@pytest.mark.parametrize(
+    ("arguments", "data", "message"),
+    [
+        ([], b" \n\t", b"nonempty Markdown"),
+        ([], b"\xff", b"utf-8"),
+        (["unexpected"], b"valid Markdown", b"Usage:"),
+    ],
+)
+def test_append_daily_cli_rejects_invalid_input(flush, arguments, data, message):
+    result = subprocess.run(
+        [*daily_append_command(), *arguments],
+        input=data,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert not result.stdout
+    assert message in result.stderr
+    assert not list(flush.DAILY_DIR.glob("*.md"))
+
+
+def test_append_daily_cli_recovers_transcript_cursor_before_replace(flush, tmp_path, monkeypatch):
+    path = tmp_path / "resume.jsonl"
+    append(path, codex("user", "original"))
+    write = flush.append_to_daily_log
+
+    def interrupt(*args, **kwargs):
+        write(*args, **kwargs)
+        raise OSError("interrupted after daily write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(flush, "append_to_daily_log", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            flush.flush_transcript(path, "resume")
+    assert flush.DAILY_PENDING_FILE.exists()
+
+    result = subprocess.run(
+        daily_append_command(),
+        input=b"Durable summary",
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+    assert not flush.DAILY_PENDING_FILE.exists()
+    assert flush.flush_transcript(path, "resume")
+    assert len(flush.calls) == 1
+    daily = Path(result.stdout.decode().strip()).read_text(encoding="utf-8")
+    assert daily.count("Durable summary") == 1
+
+
+def test_append_daily_cli_processes_wait_for_shared_lock(flush, tmp_path):
+    inputs = (b"Decision from the first process", b"Decision from the second process")
+    with ExitStack() as stack:
+        with flush.file_lock(flush.STATE_DIR / "daily.lock"):
+            processes = []
+            for index, data in enumerate(inputs):
+                source = tmp_path / f"summary-{index}.md"
+                source.write_bytes(data)
+                stdin = stack.enter_context(source.open("rb"))
+                processes.append(
+                    stack.enter_context(
+                        subprocess.Popen(
+                            daily_append_command(),
+                            stdin=stdin,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                        )
+                    )
+                )
+            for process in processes:
+                with pytest.raises(subprocess.TimeoutExpired):
+                    process.wait(timeout=0.25)
+            assert not list(flush.DAILY_DIR.glob("*.md"))
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=10)
+            assert process.returncode == 0, stderr
+            assert Path(stdout.decode().strip()).is_file()
+
+    daily = "".join(file.read_text(encoding="utf-8") for file in flush.DAILY_DIR.glob("*.md"))
+    assert daily.count("### Wrap-up (") == 2
+    assert all(daily.count(data.decode()) == 1 for data in inputs)

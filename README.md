@@ -63,14 +63,38 @@ transcript is still available. There is no periodic scan.
 
 Keep `.runtime/flush-cursors/` under the wiki root when resuming sessions. The first
 hook for a session without a cursor reads its available transcript from the beginning.
-Resuming a pre-upgrade session can therefore summarize older material again.
+On resume the worker verifies the entire processed prefix of the transcript.
+A changed prefix triggers a replay from the beginning. A legacy cursor can resume
+directly only when its 256-byte check covered the whole processed prefix.
+Otherwise the first run replays the transcript and may summarize older material
+again.
 Closed sessions are not automatically imported.
+
+The worker prepares each daily update in the same directory and replaces the
+file atomically. To add a prepared Markdown summary, run the following command
+from the compiler directory with the same project and wiki roots as the hooks.
+
+```bash
+uv run python scripts/flush.py --append-daily < summary.md
+```
+
+This command reads UTF-8 from stdin, takes the same `.runtime/daily.lock` as the
+background workers before reading the daily file, and prints the updated path.
+It adds a Wrap-up section without invoking a model or compiling the wiki.
+Direct appends and external editors bypass the lock and can lose changes
+during a concurrent flush.
 
 If the worker stops after writing a daily entry, the next worker checks the
 pending write against the daily file before advancing its cursor. Keep the
 runtime state together with the daily logs. A malformed cursor stops processing
 for that session. Restore the cursor from a known good backup, or move it aside
 to replay the transcript from the beginning and check for duplicate summaries.
+
+An incomplete entry from an older worker may require manual recovery. If the
+flush log reports a partial write, back up the affected daily file and the
+pending state before inspecting the reported byte offset. Restore the daily
+file to its last complete entry or recover the full interrupted write, then
+retry the flush. Do not discard the pending state to bypass the check.
 
 ## Key Commands
 

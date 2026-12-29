@@ -2,11 +2,17 @@
 
 ## Unreleased
 
+- `flush.py --append-daily` writes a prepared Markdown summary from stdin under
+  the same daily lock as the session hooks, without calling a model.
+
 - PreCompact and SessionEnd process new conversation text in 30,000-character parts.
   Per-session checkpoints replace the last-30-message window and time-based
   suppression for transcript flushes. Codex progress commentary is excluded.
   The first resume of an older session can reprocess previously summarized messages.
-- Recover a completed daily write after an interruption between append and checkpoint.
+- Verify the entire processed transcript prefix on resume. Legacy cursors with only
+  partial coverage of the processed prefix trigger a one-time replay.
+- Publish daily updates by atomic replacement and recover a completed write after
+  an interruption before the checkpoint.
 - Clean up Ruff findings across the CLI scripts and log provider failures at debug level.
 
 ## 2026-10-17
