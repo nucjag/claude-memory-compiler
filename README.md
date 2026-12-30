@@ -129,6 +129,64 @@ rows, duplicate rows and stale targets as errors. Matching titles or aliases
 are warnings. Review the sources before merging pages and redirect incoming links.
 The compiler does not delete articles automatically.
 
+## Local semantic search
+
+Compilation can combine lexical matches with multilingual BGE-M3 on CPU. This changes
+the articles supplied to the compiler. The two-pass question answering flow is
+unchanged. Only the embedding step is offline. Compilation still uses your chosen
+LLM provider.
+
+### One-time setup
+
+From the compiler checkout, install the optional dependencies and download the
+two pinned files from [Xenova/bge-m3](https://huggingface.co/Xenova/bge-m3).
+Run these commands in Bash. The encoder verifies both SHA-256 digests before use.
+
+```bash
+set -e
+uv sync --locked --extra semantic --inexact
+dir="$HOME/.cache/claude-memory-compiler/bge-m3"
+mkdir -p "$dir"
+base=https://huggingface.co/Xenova/bge-m3/resolve/4de13258303883538bd53b696b452bf8099f0858
+for file in tokenizer.json onnx/model_quantized.onnx; do
+  target="$dir/${file##*/}"
+  curl --retry 3 -fsSL "$base/$file" -o "$target.part"
+  mv "$target.part" "$target"
+done
+uv run --locked --extra semantic python -c 'import sys; sys.path.insert(0, "scripts"); from local_bge import load_encoder; load_encoder()'
+```
+
+Install the extra again if you recreate the environment. The model files are
+shared by the local user. For each project, ignore `.wiki/.runtime/semantic-vectors.json`
+in Git. This disposable cache holds relative paths, hashes and vectors. Treat it
+as private. Unchanged articles reuse their vectors across runs. A model or
+preprocessing change invalidates the cache.
+
+### Behavior and checks
+
+- Explicit wikilinks take priority in the order they appear. Hyphenated article
+  names and IDF fill any remaining places in the first two slots. Semantic matches
+  can take up to four of the usual eight slots. IDF fills any vacancies. The
+  article text target is 60,000 characters. The first page can exceed it.
+- Hybrid retrieval strips standard daily headings, field labels and empty
+  memory flush records. It skips standalone acknowledgements. BGE-M3 compares
+  each article's title, summary, aliases and opening text to overlapping daily
+  fragments. Each input is capped at 256 tokens. The encoder uses the normalized
+  1024-dimensional CLS vector without prefixes. Each article keeps its highest
+  cosine similarity across fragments. Scores below 0.47 are excluded from the
+  semantic branch. Explicit links and IDF are independent of this filter.
+- Without model files the compiler uses IDF. If local inference fails it logs a
+  warning and falls back to IDF. Set `CLAUDE_WIKI_SEMANTIC=0` for lexical-only
+  compilation. No model is downloaded at runtime.
+- Run `uv run --locked --extra semantic python scripts/lint.py --semantic` with
+  the project's wiki root set as above. This runs structural checks and local
+  pair comparisons, skipping the LLM contradiction check. Pairs with cosine
+  similarity of at least 0.82 are suggestions for manual review. This threshold
+  was calibrated on one Russian and English wiki. A high score can also mean
+  that two distinct articles cover related topics. Title and alias checks still
+  run independently. The command never merges articles. A missing
+  encoder returns exit code 2. Structural-only lint needs no model.
+
 ## Key Commands
 
 ```bash
@@ -194,9 +252,11 @@ codex_model = "gpt-5.6-sol"
 `gpt-5.6-sol`. The adapter passes the selected model with `codex exec --model`, because
 `--ignore-user-config` excludes the user's Codex model setting.
 
-## Why No RAG?
+## How questions use the index
 
-Karpathy's insight: at personal scale (50-500 articles), the LLM reading a structured `index.md` outperforms vector similarity. The LLM understands what you're really asking; cosine similarity just finds similar words. RAG becomes necessary at ~2,000+ articles when the index exceeds the context window.
+`query.py` asks the configured model to select links from the generated catalog.
+It then reads those pages for the answer. Local BGE-M3 changes the compiler's
+article selection and supports duplicate checks without affecting this flow.
 
 ## Technical Reference
 
@@ -205,9 +265,9 @@ See **[AGENTS.md](AGENTS.md)** for the complete technical reference: article for
 
 ## Local checks
 
-Run tests inside the project environment so that the test runner can import PyYAML.
+Run tests inside the project environment so that the test runner can import PyYAML and exercise the encoder with NumPy. No model files are needed for the unit tests.
 
 ```bash
-uv run --locked --with pytest python -m pytest -q
+uv run --locked --extra semantic --with pytest python -m pytest -q
 uv run --locked ruff check --no-fix .
 ```

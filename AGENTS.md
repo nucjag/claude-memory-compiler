@@ -275,7 +275,7 @@ When processing a daily log:
 4. Synthesize an answer with `[[wikilink]]` citations
 5. If `--file-back` is specified: create a `knowledge/qa/` article with summary and section, and update log.md. Python rebuilds index.md
 
-**Why this works without RAG:** At personal knowledge base scale (50-500 articles), the LLM reading a structured index outperforms cosine similarity. The LLM understands what the question is really asking and selects pages accordingly. Embeddings find similar words; the LLM finds relevant concepts.
+Question answering uses the catalog. Optional local embeddings apply to compilation and semantic lint.
 
 ### 3. Lint (Health Checks)
 
@@ -421,6 +421,7 @@ async for message in query(
 ):
 ```
 
+- With local BGE-M3 installed, combines lexical and semantic article selection within the existing context budget. See README.md for setup and `lint.py --semantic`. Treat possible duplicates as review suggestions. Never merge or delete solely on a similarity score.
 - Builds a prompt with: AGENTS.md schema, current index, article paths, selected related articles, and the daily log
 - Claude reads the daily log, decides what concepts to extract, and writes files directly
 - `permission_mode="acceptEdits"` auto-approves all file operations
@@ -439,7 +440,7 @@ uv run python scripts/compile.py --dry-run
 
 Selects links using the index, then reads the selected articles.
 
-At personal KB scale (50-500 articles), the LLM reading a structured index outperforms vector similarity. The LLM understands what you're really asking; cosine similarity just finds similar words.
+Local semantic ranking is separate from this two-pass query flow.
 
 **CLI:**
 ```bash

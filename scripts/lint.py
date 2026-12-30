@@ -7,6 +7,7 @@ contradictions (LLM), missing backlinks, and sparse articles.
 Usage:
     uv run python lint.py                    # all checks
     uv run python lint.py --structural-only  # skip LLM checks (faster, cheaper)
+    uv run python lint.py --semantic         # structural checks and local duplicate detection
 """
 
 from __future__ import annotations
@@ -155,6 +156,29 @@ def check_sparse_articles() -> list[dict]:
     return issues
 
 
+def check_semantic_duplicates() -> list[dict]:
+    """Suggest review of similar articles using local embeddings."""
+    import local_bge
+    from semantic import duplicate_pairs
+
+    if not local_bge.available():
+        raise RuntimeError("local BGE-M3 model is unavailable")
+
+    texts = {path: path.read_text(encoding="utf-8") for path in list_all_knowledge_articles()}
+    return [
+        {
+            "severity": "suggestion",
+            "check": "semantic_duplicate",
+            "file": left.relative_to(KNOWLEDGE_DIR).as_posix(),
+            "detail": (
+                f"Possible duplicate of `{right.relative_to(KNOWLEDGE_DIR).as_posix()}` "
+                f"(cosine similarity {score:.3f})"
+            ),
+        }
+        for score, left, right in duplicate_pairs(texts)
+    ]
+
+
 async def check_contradictions(
     provider_order: str | None,
     timeout_s: int | None,
@@ -212,7 +236,7 @@ Do NOT output anything else - no preamble, no explanation, just the formatted li
     return issues, False, ""
 
 
-def generate_report(all_issues: list[dict]) -> str:
+def generate_report(all_issues: list[dict], semantic_error: str = "") -> str:
     """Generate a markdown lint report."""
     errors = [i for i in all_issues if i["severity"] == "error"]
     warnings = [i for i in all_issues if i["severity"] == "warning"]
@@ -241,7 +265,9 @@ def generate_report(all_issues: list[dict]) -> str:
                 lines.append(f"- **[{marker}]** `{issue['file']}` - {issue['detail']}{fixable}")
             lines.append("")
 
-    if not all_issues:
+    if semantic_error:
+        lines.extend([semantic_error, ""])
+    elif not all_issues:
         lines.append("All checks passed. Knowledge base is healthy.")
         lines.append("")
 
@@ -260,10 +286,16 @@ def main():
         action="store_true",
         help="Alias for --structural-only",
     )
-    parser.add_argument(
+    edit_mode = parser.add_mutually_exclusive_group()
+    edit_mode.add_argument(
         "--fix-backlinks",
         action="store_true",
         help="Auto-fix missing backlinks before running checks",
+    )
+    edit_mode.add_argument(
+        "--semantic",
+        action="store_true",
+        help="Run structural checks and detect possible duplicates with local BGE-M3",
     )
     parser.add_argument("--provider-order", type=str, help="LLM providers order, e.g. codex,local")
     parser.add_argument("--openai-model", type=str, help="OpenAI model for fallback, default gpt-5.4")
@@ -297,7 +329,18 @@ def main():
     structural_mode = args.structural_only or args.lint_structural
     degraded_mode = False
     degraded_reason = ""
-    if not structural_mode:
+    semantic_error = ""
+    if args.semantic:
+        print("  Checking: Possible duplicates (local BGE-M3)...")
+        try:
+            issues = check_semantic_duplicates()
+        except Exception as exc:  # noqa: BLE001 - Preserve the structural report on local failure.
+            semantic_error = f"Semantic lint failed: {exc}"
+            print(f"    {semantic_error}", file=sys.stderr)
+        else:
+            all_issues.extend(issues)
+            print(f"    Found {len(issues)} issue(s)")
+    elif not structural_mode:
         print("  Checking: Contradictions (LLM)...")
         issues, degraded_mode, degraded_reason = asyncio.run(
             check_contradictions(
@@ -315,16 +358,17 @@ def main():
         print("  Skipping: Contradictions (--structural-only)")
 
     # Generate and save report
-    report = generate_report(all_issues)
+    report = generate_report(all_issues, semantic_error)
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     report_path = REPORTS_DIR / f"lint-{today_iso()}.md"
     report_path.write_text(report, encoding="utf-8")
     print(f"\nReport saved to: {report_path}")
 
     # Update state
-    state = load_state()
-    state["last_lint"] = now_iso()
-    save_state(state)
+    if not semantic_error:
+        state = load_state()
+        state["last_lint"] = now_iso()
+        save_state(state)
 
     # Summary
     errors = sum(1 for i in all_issues if i["severity"] == "error")
@@ -334,6 +378,8 @@ def main():
     if degraded_mode:
         print("Mode: degraded (LLM checks unavailable, structural checks completed)")
 
+    if semantic_error:
+        return 2
     if errors > 0:
         print("\nErrors found - knowledge base needs attention!")
         return 1

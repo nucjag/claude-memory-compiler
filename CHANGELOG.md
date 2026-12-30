@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Optionally combine IDF with local multilingual BGE-M3 for compilation. Cache article
+  vectors per wiki and suggest pairs for manual review with `lint.py --semantic`.
+  Prioritize explicit links, filter weak matches and ignore routine log headings
+  and acknowledgements during hybrid selection.
+
 - Generate the wiki index from article metadata, including custom subdirectories.
   Import existing descriptions and sections during migration. Structural lint now
   reports catalog gaps, invalid targets, repeated rows and title or alias collisions.

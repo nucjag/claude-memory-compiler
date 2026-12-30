@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import logging
 import math
+import os
 import re
 import subprocess
 from collections.abc import Iterator
@@ -22,6 +24,8 @@ from config import (
     STATE_FILE,
 )
 from transcript import file_lock
+
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -95,10 +99,12 @@ def slugify(text: str) -> str:
 
 
 # ── Wikilink helpers ──────────────────────────────────────────────────
+_WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
+
 
 def extract_wikilinks(content: str) -> list[str]:
     """Extract all [[wikilinks]] from markdown content."""
-    return re.findall(r"\[\[([^\]]+)\]\]", content)
+    return _WIKILINK_RE.findall(content)
 
 
 def wiki_article_exists(link: str) -> bool:
@@ -298,23 +304,89 @@ def enforce_backlinks() -> int:
 # ── Compile support: related-article selection and result verification ─
 
 _TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]{3,}|[А-Яа-яЁё]{5,}")
+_SLUG_RE = re.compile(r"(?<![\w./-])\w+(?:-\w+)+(?![\w/-]|\.\w)")
+_DAILY_HEADING_RE = re.compile(
+    r"^[ \t]*#{1,6}[ \t]+(?:Daily Log(?::[ \t]*\d{4}-\d{2}-\d{2})?|Sessions|"
+    r"Memory Maintenance)[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_NOOP_FLUSH_RE = re.compile(
+    r"^### Memory Flush \(\d{2}:\d{2}\)[ \t]*\n(?:[ \t]*\n)+"
+    r"FLUSH_OK - Nothing worth saving from this session[ \t]*$",
+    re.MULTILINE,
+)
+_SESSION_HEADING_RE = re.compile(
+    r"^[ \t]*#{1,6}[ \t]+Session[ \t]+\(\d{1,2}:\d{2}\)[ \t]*(?:[-–—][ \t]*)?",
+    re.IGNORECASE | re.MULTILINE,
+)
+_DAILY_LABEL_RE = re.compile(
+    r"^[ \t]*(?:\*\*|__)?(?:Context|Key Exchanges|Decisions Made|Lessons Learned|Action Items)"
+    r"(?:\*\*|__)?[ \t]*:[ \t]*(?:\*\*|__)?[ \t]*",
+    re.IGNORECASE | re.MULTILINE,
+)
+_ACKNOWLEDGMENT_RE = re.compile(
+    r"(?:[\s.,!?]*(?:окей|ок|да|спасибо|okay|ok|yes|thanks|thank you)\b)+[\s.,!?]*",
+    re.IGNORECASE,
+)
 
 
 def _tokens(text: str) -> set[str]:
     return {t.lower() for t in _TOKEN_RE.findall(text)}
 
 
-def select_related_articles(log_text: str, n: int = 8, max_chars: int = 60_000) -> list[Path]:
-    """Pick the articles that share the most distinctive words with a daily log.
+def _hybrid_query(log_text: str) -> str:
+    query = _NOOP_FLUSH_RE.sub("", log_text.replace("\r\n", "\n"))
+    query = _DAILY_HEADING_RE.sub("", query)
+    query = _SESSION_HEADING_RE.sub("", query)
+    query = _DAILY_LABEL_RE.sub("", query).strip()
+    return "" if _ACKNOWLEDGMENT_RE.fullmatch(query) else query
 
-    Deterministic and model-free: words are weighted by inverse document frequency
-    over all articles, words present in more than 30% of articles are ignored.
+
+def _linked_articles(articles: list[Path], query: str) -> Iterator[Path]:
+    links = extract_wikilinks(query.casefold())
+    if not links:
+        return
+    by_path = {
+        article.relative_to(KNOWLEDGE_DIR).with_suffix("").as_posix().casefold(): article
+        for article in articles
+        if article.is_relative_to(KNOWLEDGE_DIR)
+    }
+    for link in links:
+        target = re.split(r"[#|]", link, maxsplit=1)[0].strip().removesuffix(".md")
+        if target in by_path:
+            yield by_path[target]
+
+
+def select_related_articles(log_text: str, n: int = 8, max_chars: int = 60_000) -> list[Path]:
+    """Pick related articles by IDF and, when available, local semantic search.
+
+    The hybrid ranking prioritizes explicit wikilinks in order of mention, then
+    adds anchors and alternates semantic and IDF candidates under a shared budget.
     """
+    if not log_text.strip():
+        return []
     articles = list_all_knowledge_articles()
     if not articles:
         return []
 
     texts = {a: a.read_text(encoding="utf-8") for a in articles}
+    query = log_text
+    semantic_candidates: list[Path] | None = None
+    if os.environ.get("CLAUDE_WIKI_SEMANTIC") != "0":
+        try:
+            import local_bge
+
+            if local_bge.available():
+                from semantic import rank
+
+                cleaned = _hybrid_query(log_text)
+                if not cleaned:
+                    return []
+                semantic_candidates = rank(texts, cleaned)
+                query = cleaned
+        except Exception as exc:  # noqa: BLE001 - Optional ranking must preserve IDF fallback.
+            logger.warning("Local semantic ranking failed, using IDF: %s", exc)
+
     article_tokens = {a: _tokens(t) | _tokens(a.stem.replace("-", " ")) for a, t in texts.items()}
     doc_freq: dict[str, int] = {}
     for toks in article_tokens.values():
@@ -322,7 +394,7 @@ def select_related_articles(log_text: str, n: int = 8, max_chars: int = 60_000) 
             doc_freq[t] = doc_freq.get(t, 0) + 1
 
     total = len(articles)
-    log_tokens = _tokens(log_text)
+    log_tokens = _tokens(query)
     scored: list[tuple[float, Path]] = []
     for article, toks in article_tokens.items():
         score = 0.0
@@ -335,16 +407,47 @@ def select_related_articles(log_text: str, n: int = 8, max_chars: int = 60_000) 
             scored.append((score, article))
 
     scored.sort(key=lambda x: (-x[0], str(x[1])))
+    idf = (article for _, article in scored)
     selected: list[Path] = []
     used = 0
-    for _, article in scored:
-        size = len(texts[article])
-        if selected and used + size > max_chars:
-            continue
-        selected.append(article)
-        used += size
-        if len(selected) >= n:
-            break
+    limit = max(n, 1)  # Preserve the legacy selection of one article when n <= 0.
+
+    def take_next(candidates: Iterator[Path]) -> bool:
+        nonlocal used
+        for article in candidates:
+            if article in selected:
+                continue
+            size = len(texts[article])
+            if selected and used + size > max_chars:
+                continue
+            selected.append(article)
+            used += size
+            return True
+        return False
+
+    if semantic_candidates is not None:
+        linked = _linked_articles(articles, query)
+        while len(selected) < limit and take_next(linked):
+            pass
+
+        anchors = min(2, limit)
+        bare_slugs = set(_SLUG_RE.findall(_WIKILINK_RE.sub(" ", query.casefold())))
+        exact_slugs = (article for article in articles if article.stem.casefold() in bare_slugs)
+        for anchor_candidates in (exact_slugs, idf):
+            while len(selected) < anchors and take_next(anchor_candidates):
+                pass
+
+        candidates = iter(semantic_candidates)
+        semantic_limit = min(4, max(1, limit // 2))
+        for semantic_count in range(1, semantic_limit + 1):
+            if len(selected) >= limit or not take_next(candidates):
+                break
+            # Alternate while there is room for the remaining semantic candidates.
+            if limit - len(selected) > semantic_limit - semantic_count:
+                take_next(idf)
+
+    while len(selected) < limit and take_next(idf):
+        pass
     return selected
 
 
