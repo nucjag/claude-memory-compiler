@@ -25,6 +25,7 @@ import sys
 from contextlib import nullcontext
 from pathlib import Path
 
+from article_context import render_related_context
 from config import (
     AGENTS_FILE,
     CONCEPTS_DIR,
@@ -91,12 +92,9 @@ async def compile_daily_log(
     schema = AGENTS_FILE.read_text(encoding="utf-8")
     wiki_index = read_wiki_index()
 
-    # Send the index, all article paths and only the most related articles in full.
-    # Sending every article overflows the model context as the wiki grows.
-    related = select_related_articles(log_content)
-    related_context = "\n\n".join(
-        f"### {p.relative_to(KNOWLEDGE_DIR).as_posix()}\n```markdown\n{p.read_text(encoding='utf-8')}\n```"
-        for p in related
+    related = select_related_articles(log_content, max_chars=None)
+    related_context = render_related_context(
+        related, KNOWLEDGE_DIR, log_content, max_chars=60_000
     )
     all_paths = "\n".join(f"- {p}" for p in list_all_knowledge_articles())
 
@@ -113,14 +111,16 @@ and extract knowledge into structured wiki articles.
 
 {wiki_index}
 
-## Most Related Existing Articles (full text)
+## Most Related Existing Articles
+
+An "Excerpt" marker identifies partial text. Entries without that marker contain the full text.
+Use excerpts to locate relevant material.
+Open the full original with the Read tool before editing or linking any existing article.
+Never replace an article based on an excerpt.
 
 {related_context if related_context else "(none selected)"}
 
 ## All Existing Article Paths
-
-Full text of the other articles is NOT included. Open any of them with the Read tool before
-updating or linking it.
 
 {all_paths if all_paths else "(No existing articles yet)"}
 

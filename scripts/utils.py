@@ -357,11 +357,14 @@ def _linked_articles(articles: list[Path], query: str) -> Iterator[Path]:
             yield by_path[target]
 
 
-def select_related_articles(log_text: str, n: int = 8, max_chars: int = 60_000) -> list[Path]:
+def select_related_articles(
+    log_text: str, n: int = 8, max_chars: int | None = 60_000
+) -> list[Path]:
     """Pick related articles by IDF and, when available, local semantic search.
 
     The hybrid ranking prioritizes explicit wikilinks in order of mention, then
-    adds anchors and alternates semantic and IDF candidates under a shared budget.
+    adds anchors and alternates semantic and IDF candidates. Pass None to rank
+    without a character budget.
     """
     if not log_text.strip():
         return []
@@ -418,7 +421,7 @@ def select_related_articles(log_text: str, n: int = 8, max_chars: int = 60_000) 
             if article in selected:
                 continue
             size = len(texts[article])
-            if selected and used + size > max_chars:
+            if max_chars is not None and selected and used + size > max_chars:
                 continue
             selected.append(article)
             used += size

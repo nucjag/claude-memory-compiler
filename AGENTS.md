@@ -422,7 +422,8 @@ async for message in query(
 ```
 
 - With local BGE-M3 installed, combines lexical and semantic article selection within the existing context budget. See README.md for setup and `lint.py --semantic`. Treat possible duplicates as review suggestions. Never merge or delete solely on a similarity score.
-- Builds a prompt with: AGENTS.md schema, current index, article paths, selected related articles, and the daily log
+- Builds the prompt from this schema, the index, paths, up to eight related articles and the daily log.
+- Only the related article blocks share the 60,000-character limit. They can contain excerpts. Open the full original before editing or linking an existing page. Never reconstruct or overwrite a page from an excerpt.
 - Claude reads the daily log, decides what concepts to extract, and writes files directly
 - `permission_mode="acceptEdits"` auto-approves all file operations
 - Incremental: tracks SHA-256 hashes of daily logs in `state.json`, skips unchanged files

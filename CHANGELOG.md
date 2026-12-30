@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Rank up to eight articles before splitting a strict 60,000-character context
+  budget. Keep short articles intact and show marked excerpts of longer ones.
+
 - Optionally combine IDF with local multilingual BGE-M3 for compilation. Cache article
   vectors per wiki and suggest pairs for manual review with `lint.py --semantic`.
   Prioritize explicit links, filter weak matches and ignore routine log headings

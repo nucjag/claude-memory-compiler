@@ -19,7 +19,7 @@ CLAUDE_WIKI_ROOT=.wiki CLAUDE_WIKI_TIMEZONE=Europe/Moscow \
 uv run --directory .claude/wiki/claude-memory-compiler python scripts/<command>.py
 ```
 
-Adapted from [Karpathy's LLM Knowledge Base](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) architecture, but instead of clipping web articles, the raw data is your own conversations with Claude Code. When a session ends (or auto-compacts mid-session), Claude Code hooks capture the conversation transcript and spawn a background process that uses the [Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk) to extract the important stuff - decisions, lessons learned, patterns, gotchas - and appends it to a daily log. You then compile those daily logs into structured, cross-referenced knowledge articles organized by concept. Retrieval uses a simple index file instead of RAG - no vector database, no embeddings, just markdown.
+Adapted from [Karpathy's LLM Knowledge Base](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) architecture, but instead of clipping web articles, the raw data is your own conversations with Claude Code. When a session ends (or auto-compacts mid-session), Claude Code hooks capture the conversation transcript and spawn a background process that uses the [Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk) to extract the important stuff - decisions, lessons learned, patterns, gotchas - and appends it to a daily log. You then compile those daily logs into structured, cross-referenced knowledge articles organized by concept. Question answering uses the Markdown index. Compilation can also use local BGE-M3 embeddings.
 
 Anthropic has clarified that personal use of the Claude Agent SDK is covered under your existing Claude subscription (Max, Team, or Enterprise) - no separate API credits needed. Unlike OpenClaw, which requires API billing for its memory flush, this runs on your subscription.
 
@@ -166,8 +166,14 @@ preprocessing change invalidates the cache.
 
 - Explicit wikilinks take priority in the order they appear. Hyphenated article
   names and IDF fill any remaining places in the first two slots. Semantic matches
-  can take up to four of the usual eight slots. IDF fills any vacancies. The
-  article text target is 60,000 characters. The first page can exceed it.
+  can take up to four of the usual eight slots. IDF fills any vacancies.
+- Compilation ranks up to eight pages before allocating space. The rendered
+  article blocks together have a hard limit of 60,000 characters, including
+  paths, labels and formatting. Short pages stay whole. Longer pages share the
+  remaining space and include marked excerpts chosen using the daily log.
+  The first page follows the same limit. Open the original file before editing
+  or linking it. The schema, catalog, path list and daily log are separate
+  inputs outside this limit.
 - Hybrid retrieval strips standard daily headings, field labels and empty
   memory flush records. It skips standalone acknowledgements. BGE-M3 compares
   each article's title, summary, aliases and opening text to overlapping daily
