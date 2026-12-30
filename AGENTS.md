@@ -269,13 +269,10 @@ When processing a daily log:
 
 ### 2. Query (Ask the Knowledge Base)
 
-1. Read `knowledge/index.md` (the master catalog)
-2. Based on the question, identify 3-10 relevant articles from the index
-3. Read those articles in full
-4. Synthesize an answer with `[[wikilink]]` citations
-5. If `--file-back` is specified: create a `knowledge/qa/` article with summary and section, and update log.md. Python rebuilds index.md
-
-Question answering uses the catalog. Optional local embeddings apply to compilation and semantic lint.
+1. Retrieve related pages with the same local engine used during compilation.
+2. Use the supplied full articles and marked excerpts to answer the question.
+3. Cite the supporting pages with `[[wikilink]]` references and identify gaps.
+4. With `--file-back`, save a substantive answer under `knowledge/qa/` and update log.md. Python rebuilds index.md.
 
 ### 3. Lint (Health Checks)
 
@@ -317,14 +314,14 @@ llm-personal-kb/
 |-- pyproject.toml                   # Dependencies (at root so hooks can find it)
 |-- daily/                           # "Source code" - conversation logs (immutable)
 |-- knowledge/                       # "Executable" - compiled knowledge (LLM-owned)
-|   |-- index.md                     #   Master catalog - THE retrieval mechanism
+|   |-- index.md                     #   Generated master catalog
 |   |-- log.md                       #   Append-only build log
 |   |-- concepts/                    #   Atomic knowledge articles
 |   |-- connections/                 #   Cross-cutting insights linking 2+ concepts
 |   |-- qa/                          #   Filed query answers (compounding knowledge)
 |-- scripts/                         # CLI tools
 |   |-- compile.py                   #   Compile daily logs -> knowledge articles
-|   |-- query.py                     #   Ask questions (index-guided, no RAG)
+|   |-- query.py                     #   Ask questions using local retrieval
 |   |-- lint.py                      #   7 health checks
 |   |-- flush.py                     #   Extract memories from conversations (background)
 |   |-- config.py                    #   Path constants
@@ -422,12 +419,12 @@ async for message in query(
 ```
 
 - With local BGE-M3 installed, combines lexical and semantic article selection within the existing context budget. See README.md for setup and `lint.py --semantic`. Treat possible duplicates as review suggestions. Never merge or delete solely on a similarity score.
-- Builds the prompt from this schema, the index, paths, up to eight related articles and the daily log.
+- Processes up to four chronological topics per day. Each pass uses this schema, the latest index, paths, up to eight related articles and one daily fragment.
 - Only the related article blocks share the 60,000-character limit. They can contain excerpts. Open the full original before editing or linking an existing page. Never reconstruct or overwrite a page from an excerpt.
 - Claude reads the daily log, decides what concepts to extract, and writes files directly
 - `permission_mode="acceptEdits"` auto-approves all file operations
 - Incremental: tracks SHA-256 hashes of daily logs in `state.json`, skips unchanged files
-- Cost: ~$0.45-0.65 per daily log (increases as KB grows)
+- Cost depends on the provider, number of passes and context size.
 
 **CLI:**
 ```bash
@@ -437,11 +434,9 @@ uv run python scripts/compile.py --file daily/2026-04-01.md
 uv run python scripts/compile.py --dry-run
 ```
 
-### query.py - Index-Guided Retrieval
+### query.py - Shared retrieval
 
-Selects links using the index, then reads the selected articles.
-
-Local semantic ranking is separate from this two-pass query flow.
+Searches locally using BM25, direct links, related pages, optional section embeddings and optional BGE reranking. The configured provider synthesizes the answer.
 
 **CLI:**
 ```bash
@@ -524,6 +519,6 @@ Add directories like `people/`, `projects/`, `tools/` to `knowledge/`. Define th
 
 The knowledge base is pure markdown with `[[wikilinks]]` - works natively in Obsidian. Point a vault at `knowledge/` for graph view, backlinks, and search.
 
-### Scaling Beyond Index-Guided Retrieval
+### Scaling retrieval
 
-At ~2,000+ articles / ~2M+ tokens, the index becomes too large for the context window. At that point, add hybrid RAG (keyword + semantic search) as a retrieval layer before the LLM. See Karpathy's recommendation of `qmd` by Tobi Lutke for search at scale.
+Use scripts/benchmark.py with labeled questions or historical daily snapshots before changing retrieval defaults. See README.md for the input format and model setup.

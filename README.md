@@ -2,7 +2,7 @@
 
 **Your AI conversations compile themselves into a searchable knowledge base.**
 
-> **Fork note:** this repository ([nucjag/claude-memory-compiler](https://github.com/nucjag/claude-memory-compiler)) is forked from upstream [coleam00/claude-memory-compiler](https://github.com/coleam00/claude-memory-compiler) and is adapted for the sdd-factory workflow: reads/writes `.sdd/context.md` and `.sdd/token-usage.log`, adds an OpenAI fallback provider (`llm_client.py`, `--provider-order`, `--openai-model`), two-pass index-guided `query.py`.
+> **Fork note:** this repository ([nucjag/claude-memory-compiler](https://github.com/nucjag/claude-memory-compiler)) is forked from upstream [coleam00/claude-memory-compiler](https://github.com/coleam00/claude-memory-compiler) and is adapted for the sdd-factory workflow: reads/writes `.sdd/context.md` and `.sdd/token-usage.log`, adds an OpenAI fallback provider (`llm_client.py`, `--provider-order`, `--openai-model`), shared local retrieval for compilation and questions.
 
 ## Repository Integration Note (sdd-factory)
 
@@ -19,7 +19,7 @@ CLAUDE_WIKI_ROOT=.wiki CLAUDE_WIKI_TIMEZONE=Europe/Moscow \
 uv run --directory .claude/wiki/claude-memory-compiler python scripts/<command>.py
 ```
 
-Adapted from [Karpathy's LLM Knowledge Base](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) architecture, but instead of clipping web articles, the raw data is your own conversations with Claude Code. When a session ends (or auto-compacts mid-session), Claude Code hooks capture the conversation transcript and spawn a background process that uses the [Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk) to extract the important stuff - decisions, lessons learned, patterns, gotchas - and appends it to a daily log. You then compile those daily logs into structured, cross-referenced knowledge articles organized by concept. Question answering uses the Markdown index. Compilation can also use local BGE-M3 embeddings.
+Adapted from [Karpathy's LLM Knowledge Base](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) architecture, but instead of clipping web articles, the raw data is your own conversations with Claude Code. When a session ends (or auto-compacts mid-session), Claude Code hooks capture the conversation transcript and spawn a background process that uses the [Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk) to extract the important stuff - decisions, lessons learned, patterns, gotchas - and appends it to a daily log. You then compile those daily logs into structured, cross-referenced knowledge articles organized by concept. Questions and compilation share local retrieval over Markdown articles.
 
 Anthropic has clarified that personal use of the Claude Agent SDK is covered under your existing Claude subscription (Max, Team, or Enterprise) - no separate API credits needed. Unlike OpenClaw, which requires API billing for its memory flush, this runs on your subscription.
 
@@ -47,7 +47,7 @@ Conversation -> SessionEnd/PreCompact hooks -> flush.py extracts knowledge
 - **Hooks** capture conversations automatically (session end + pre-compaction safety net)
 - **flush.py** asks the configured provider what to save from each new part of the conversation, and, only with `CLAUDE_WIKI_AUTO_COMPILE=1`, triggers end-of-day compilation after 6 PM
 - **compile.py** turns daily logs into organized concept articles with cross-references (triggered automatically or run manually)
-- **query.py** answers questions using index-guided retrieval (no RAG needed at personal scale)
+- **query.py** finds relevant passages locally and asks the configured model for a cited answer
 - **lint.py** checks index coverage, title and alias collisions, broken links, orphans, contradictions and staleness
 - `lint.py` exit codes: `0` no errors (warnings are non-blocking), `1` wiki lint errors, `2` technical execution failure.
 - Successful daily compilations are recorded by content hash in the tracked `.wiki/knowledge/compiled-daily.json` manifest; `wiki-memory freshness` checks that every current daily file matches it.
@@ -131,10 +131,9 @@ The compiler does not delete articles automatically.
 
 ## Local semantic search
 
-Compilation can combine lexical matches with multilingual BGE-M3 on CPU. This changes
-the articles supplied to the compiler. The two-pass question answering flow is
-unchanged. Only the embedding step is offline. Compilation still uses your chosen
-LLM provider.
+`compile.py` and `query.py` share full-text BM25, direct references, linked pages
+and optional local neural models. Retrieval runs on CPU. Writing articles and
+answering questions still use your configured LLM provider.
 
 ### One-time setup
 
@@ -162,28 +161,46 @@ in Git. This disposable cache holds relative paths, hashes and vectors. Treat it
 as private. Unchanged articles reuse their vectors across runs. A model or
 preprocessing change invalidates the cache.
 
+### Optional local reranker
+
+With the semantic extra installed, download the pinned cross-encoder once.
+The loader verifies both files before inference. No model is downloaded at runtime.
+
+```bash
+set -e
+dir="$HOME/.cache/claude-memory-compiler/bge-reranker-v2-m3"
+mkdir -p "$dir"
+base=https://huggingface.co/onnx-community/bge-reranker-v2-m3-ONNX/resolve/6f5ff65298512715a1e669753bc754d2bc8f367b
+for file in tokenizer.json onnx/model_quantized.onnx; do
+  target="$dir/${file##*/}"
+  curl --retry 3 -fsSL "$base/$file" -o "$target.part"
+  mv "$target.part" "$target"
+done
+```
+
 ### Behavior and checks
 
-- Explicit wikilinks take priority in the order they appear. Hyphenated article
-  names and IDF fill any remaining places in the first two slots. Semantic matches
-  can take up to four of the usual eight slots. IDF fills any vacancies.
-- Compilation ranks up to eight pages before allocating space. The rendered
-  article blocks together have a hard limit of 60,000 characters, including
-  paths, labels and formatting. Short pages stay whole. Longer pages share the
-  remaining space and include marked excerpts chosen using the daily log.
-  The first page follows the same limit. Open the original file before editing
-  or linking it. The schema, catalog, path list and daily log are separate
-  inputs outside this limit.
-- Hybrid retrieval strips standard daily headings, field labels and empty
-  memory flush records. It skips standalone acknowledgements. BGE-M3 compares
-  each article's title, summary, aliases and opening text to overlapping daily
-  fragments. Each input is capped at 256 tokens. The encoder uses the normalized
-  1024-dimensional CLS vector without prefixes. Each article keeps its highest
-  cosine similarity across fragments. Scores below 0.47 are excluded from the
-  semantic branch. Explicit links and IDF are independent of this filter.
-- Without model files the compiler uses IDF. If local inference fails it logs a
-  warning and falls back to IDF. Set `CLAUDE_WIKI_SEMANTIC=0` for lexical-only
-  compilation. No model is downloaded at runtime.
+- Explicit wiki references have priority. The retrieval engine combines BM25
+  with BGE-M3 section matches, expands links from leading pages and can rerank
+  a bounded shortlist with BGE reranker v2 M3. Set `CLAUDE_WIKI_RERANK=0` to
+  disable reranking or `CLAUDE_WIKI_SEMANTIC=0` for lexical retrieval.
+  Missing models leave the lexical search usable.
+- The encoder splits long sections into overlapping windows. The semantic
+  ranking combines the best passage with a second ranking based on the article
+  title, summary, aliases and introduction. The selected passage anchors the
+  excerpt when the full article exceeds the available space. Vectors live
+  under `~/.cache/claude-memory-compiler/sections/`, keyed by wiki root.
+  Keep this cache private. The separate article cache is used by semantic lint.
+- A daily log can produce up to four sequential passes at session or topic
+  boundaries. Each pass searches independently and sees earlier edits. A day
+  counts as compiled only after all passes succeed. This can increase provider
+  calls and cost. A cohesive day can be processed in one pass. A retry with
+  unchanged input resumes after the last locally confirmed pass. Inspect the
+  last edits if a provider stopped before its pass could be checkpointed.
+- Up to eight pages per compilation pass share 60,000 characters including
+  formatting. Full short pages and marked excerpts share this budget. Open the
+  original before editing or linking a page. The schema, catalog, paths and
+  current daily fragment consume additional context.
 - Run `uv run --locked --extra semantic python scripts/lint.py --semantic` with
   the project's wiki root set as above. This runs structural checks and local
   pair comparisons, skipping the LLM contradiction check. Pairs with cosine
@@ -258,11 +275,39 @@ codex_model = "gpt-5.6-sol"
 `gpt-5.6-sol`. The adapter passes the selected model with `codex exec --model`, because
 `--ignore-user-config` excludes the user's Codex model setting.
 
-## How questions use the index
+## Measuring retrieval
 
-`query.py` asks the configured model to select links from the generated catalog.
-It then reads those pages for the answer. Local BGE-M3 changes the compiler's
-article selection and supports duplicate checks without affecting this flow.
+Use the same wiki root as for compilation. The following commands run locally,
+without asking an LLM to write articles or answer questions.
+
+```bash
+uv run --locked --extra semantic python scripts/benchmark.py --warm
+uv run --locked --extra semantic python scripts/benchmark.py --questions questions.jsonl
+uv run --locked --extra semantic python scripts/benchmark.py --history /path/to/project --revision HEAD --limit 15
+```
+
+For a lexical baseline set `CLAUDE_WIKI_SEMANTIC=0` and leave
+`CLAUDE_WIKI_RERANK` unset. With embeddings enabled, compare
+`CLAUDE_WIKI_RERANK=0` against `CLAUDE_WIKI_RERANK=1`. The latter requires a
+working reranker for benchmarking. Check the reported attempts, applied
+rerankings and budget skips. Up to 12 candidates can be rescored. For long logs
+the reranker uses the Context fields when available. Queries over 1,000
+characters or 128 tokens skip this step. The initial retrieval still uses the
+cleaned query, including text outside the Context fields.
+
+Each JSONL row has a question and expected paths relative to `knowledge/`,
+for example `{"query":"How do I resume a session?","expected":["concepts/resume.md"]}`.
+Pin the Git revision when comparing runs. The historical benchmark examines
+up to 30 manifest commits, skips empty or technical logs and logs over 20,000
+characters, and keeps the latest eligible version of a day. It checks the
+daily manifest hash, searches articles from the parent commit and treats
+existing pages that gained a reference to that day as targets. Hit rates,
+recall and reciprocal rank are averaged per case. The matched article totals
+count day–article pairs so they can also be divided by expected articles to
+compute micro recall. Compare single
+search results separately from the union of topic searches. Historical edits
+are a proxy for relevance. These scores do not measure answer accuracy or
+whether the compiler preserved every decision.
 
 ## Technical Reference
 

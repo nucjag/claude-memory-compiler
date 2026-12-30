@@ -104,6 +104,24 @@ class LocalBGEEncoder:
         source = ":".join((_MODEL_REVISION, _SHA256[_MODEL_FILE], _SHA256[_TOKENIZER_FILE]))
         self.fingerprint = hashlib.sha256(f"{source}:{processing}".encode()).hexdigest()
 
+    def passage_chunks(self, prefix: str, text: str) -> list[str]:
+        """Split source text at tokenizer offsets, keeping space for context and special tokens."""
+        passage_tokens = _MAX_TOKENS - 2
+        overlap_tokens = 32
+        chunks = []
+        while text:
+            offsets = self._tokenizer.encode(prefix + text, add_special_tokens=False).offsets
+            if len(offsets) <= passage_tokens:
+                chunks.append(text)
+                break
+            end = offsets[passage_tokens - 1][1] - len(prefix)
+            next_start = offsets[passage_tokens - overlap_tokens][0] - len(prefix)
+            if end <= 0 or next_start <= 0:
+                raise RuntimeError("Local BGE-M3 passage context exceeds the token limit")
+            chunks.append(text[:end])
+            text = text[next_start:]
+        return chunks
+
     def encode(self, texts: list[str], *, query: bool = False) -> list[list[float]]:
         """Encode questions or passages as unit-length vectors with identical preprocessing."""
         import numpy as np

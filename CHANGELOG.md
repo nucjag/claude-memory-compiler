@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Share BM25, linked-page retrieval, section-level BGE-M3 and optional local
+  reranking across questions and compilation. Split multi-topic days into
+  bounded sequential passes and record progress for retries.
+- Add a local retrieval benchmark for labeled questions and historical daily
+  logs, plus section cache warm-up.
+
 - Rank up to eight articles before splitting a strict 60,000-character context
   budget. Keep short articles intact and show marked excerpts of longer ones.
 

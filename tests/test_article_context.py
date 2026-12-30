@@ -129,3 +129,29 @@ def test_excerpt_keeps_document_order_and_preserves_table_lines(render, tmp_path
     assert result.count("## Early\n") == 1
     assert result.index("First matching cobalt") < result.index("Second section documents")
     assert "| Mineral | Color |\n| --- | --- |\n| cobalt | blue |" in result
+
+
+def test_excerpt_reopens_preferred_heading_after_another_section(render, tmp_path):
+    preferred = "## Current\nThe default endpoint restores tickets from the journal."
+    old = "The deprecated endpoint restores tickets from the archive."
+    current = "The current endpoint keeps the journal for three days."
+    article = _write(
+        tmp_path,
+        "tickets.md",
+        f"# Tickets\n\n## Deprecated\n\n{old}\n\n"
+        f"{preferred}\n\n{current}\n\n## Background\n\n" + "Other material. " * 300,
+    )
+
+    result = render(
+        [article],
+        tmp_path,
+        "Which endpoint restores tickets from the journal?",
+        max_chars=330,
+        fragments={article: preferred},
+    )
+
+    assert len(result) <= 330
+    assert "(Excerpt." in result
+    assert preferred in result
+    assert result.index(f"## Deprecated\n{old}") < result.index(f"## Current\n{current}")
+    assert result.count("## Current\n") == 2

@@ -27,6 +27,8 @@ def run(wiki, *arguments):
             "CLAUDE_WIKI_ROOT": str(wiki),
             "PYTHONPATH": str(SCRIPTS),
             "LLM_PROVIDER_ORDER": "codex,local",
+            "CLAUDE_WIKI_SEMANTIC": "0",
+            "CLAUDE_WIKI_RERANK": "0",
         },
         cwd=wiki,
         capture_output=True,
@@ -68,7 +70,8 @@ async def model(*, prompt, **kwargs):
     assert "do not write or edit that file" in prompt
     (compile.KNOWLEDGE_DIR / "new.md").write_text({generated!r}, encoding="utf-8")
     (compile.KNOWLEDGE_DIR / "log.md").write_text(
-        "## [2026-12-29T20:00:00] compile | daily/2026-12-29.md\\n", encoding="utf-8"
+        next(line.strip() for line in prompt.splitlines() if line.lstrip().startswith("## [") and "(topic " in line) + "\\n",
+        encoding="utf-8",
     )
     return LLMResult(ok=True, provider="test")
 
@@ -116,21 +119,23 @@ import asyncio
 import query
 from llm_client import LLMResult
 
+calls = []
+
 async def model(prompt, cwd, *, writable):
-    if writable:
-        assert "# Nested topic" in prompt
-        assert "titles and aliases" in prompt
-        assert "index_section" in prompt
-        path = query.QA_DIR / "nested" / "how.md"
-        path.parent.mkdir(parents=True)
-        path.write_text({NESTED.replace("Nested topic", "Q&A topic")!r}, encoding="utf-8")
-        return LLMResult(ok=True, provider="test", text="Answer")
-    assert "[[architecture/layers/topic]]" in prompt
+    calls.append(writable)
+    assert writable is True
+    assert "# Nested topic" in prompt
+    assert "titles and aliases" in prompt
+    assert "index_section" in prompt
     assert "stale index" not in prompt
-    return LLMResult(ok=True, provider="test", text="[[architecture/layers/topic]]")
+    path = query.QA_DIR / "nested" / "how.md"
+    path.parent.mkdir(parents=True)
+    path.write_text({NESTED.replace("Nested topic", "Q&A topic")!r}, encoding="utf-8")
+    return LLMResult(ok=True, provider="test", text="Answer")
 
 query._run_codex = model
-assert asyncio.run(query.run_query("How?", file_back=True)) == ("Answer", 1, 1)
+assert asyncio.run(query.run_query("Nested topic?", file_back=True)) == ("Answer", 1, 1)
+assert calls == [True]
 """)
     assert result.returncode == 0, result.stderr
     assert "[[qa/nested/how]]" in index.read_text(encoding="utf-8")
@@ -190,3 +195,165 @@ assert child.wait(timeout=10) == 0
 """)
     assert result.returncode == 0, result.stderr
     assert "[[topic]]" in (tmp_path / "knowledge/index.md").read_text(encoding="utf-8")
+
+
+def test_compile_resumes_after_unverified_topic_without_marking_the_day(tmp_path):
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    source = daily / "2026-12-29.md"
+    source.write_text(
+        "# Daily Log\n\n## Sessions\n\n### Session (10:00) - Orchid cultivation\n\n"
+        "Orchids grow in porous bark.\n\n### Session (10:00) - Database migrations\n\n"
+        "SQLite migration rolls back all statements after an error.\n",
+        encoding="utf-8",
+    )
+    result = run(tmp_path, "-c", """
+import compile
+from llm_client import LLMResult
+
+compile.now_iso = lambda: "2026-12-29T10:00:00"
+calls = []
+
+async def model(*, prompt, **kwargs):
+    context = prompt.split("## Daily Log to Compile", 1)[1].split("## Your Task", 1)[0]
+    header = next(line.strip() for line in prompt.splitlines() if line.lstrip().startswith("## [") and "(topic " in line)
+    build_log = compile.KNOWLEDGE_DIR / "log.md"
+    calls.append(header)
+    if len(calls) == 1:
+        assert "Orchids grow" in context and "SQLite migration" not in context
+        (compile.KNOWLEDGE_DIR / "orchid.md").write_text(
+            "---\\ntitle: Orchid cultivation\\nsummary: Grow orchids in bark.\\nindex_section: Topics\\n---\\n",
+            encoding="utf-8",
+        )
+    else:
+        assert "SQLite migration" in context and "Orchids grow" not in context
+        assert "[[orchid]]" in prompt.split("## Current Wiki Index", 1)[1].split(
+            "## Most Related Existing Articles", 1,
+        )[0]
+    with build_log.open("a", encoding="utf-8") as stream:
+        stream.write((calls[0] if len(calls) == 2 else header) + "\\n")
+    return LLMResult(ok=True, provider="test")
+
+compile.run_compile_with_fallback = model
+try:
+    compile.main()
+except SystemExit as failure:
+    assert failure.code == 2
+else:
+    raise AssertionError("The old pass marker was incorrectly accepted")
+assert not (compile.KNOWLEDGE_DIR / "compiled-daily.json").exists()
+assert not compile.load_state()["ingested"]
+assert len(calls) == 2
+compile.main()
+assert len(calls) == 3 and len(set(calls)) == 3
+assert "topic 2/2" in calls[2]
+assert compile.load_state()["ingested"]["2026-12-29.md"]["hash"]
+assert not compile.load_state()["compile_progress"]
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "COMPILE_INCOMPLETE" in result.stdout
+
+
+def test_query_calls_readonly_provider_once_and_preserves_wiki(tmp_path):
+    article(tmp_path, "architecture/layers/topic.md")
+    index = article(tmp_path, "index.md", STALE_INDEX)
+    result = run(tmp_path, "-c", """
+import asyncio
+import query
+from llm_client import LLMResult
+
+calls = []
+
+async def model(prompt, cwd, *, writable):
+    calls.append(writable)
+    assert "# Nested topic" in prompt
+    assert "architecture/layers/topic.md" in prompt
+    assert "stale index" not in prompt
+    return LLMResult(ok=True, provider="test", text="Answer [[architecture/layers/topic]]")
+
+query._run_codex = model
+assert asyncio.run(query.run_query("Nested topic?")) == (
+    "Answer [[architecture/layers/topic]]", 1, 1,
+)
+assert calls == [False]
+assert "No relevant articles" in asyncio.run(query.run_query("porcupine", file_back=True))[0]
+assert calls == [False]
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert index.read_text(encoding="utf-8") == STALE_INDEX
+    assert not (index.parent / "qa").exists()
+    assert not (index.parent / "log.md").exists()
+    assert "WIKI_QUERY story=unknown selected=1 total=1" in (
+        tmp_path / ".sdd/token-usage.log"
+    ).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("saved_manifest", [False, True])
+def test_compile_recovers_after_interrupted_manifest_publication(tmp_path, saved_manifest):
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    source = daily / "2026-12-29.md"
+    source.write_text(
+        "## Orchid cultivation\n\nOrchids grow in porous bark.\n\n"
+        "## Database migrations\n\nSQLite rolls back a failed migration.\n",
+        encoding="utf-8",
+    )
+    result = run(tmp_path, "-c", f"""
+import sys
+import compile
+from llm_client import LLMResult
+
+calls = []
+name = "2026-12-29.md"
+
+async def model(*, prompt, **kwargs):
+    header = next(
+        line.strip() for line in prompt.splitlines()
+        if line.lstrip().startswith("## [") and "(topic " in line
+    )
+    calls.append(header)
+    with (compile.KNOWLEDGE_DIR / "log.md").open("a", encoding="utf-8") as stream:
+        stream.write(header + "\\n")
+    return LLMResult(ok=True, provider="test", cost_usd=0.25)
+
+save_manifest = compile.save_compiled_daily
+
+def interrupted(files):
+    if {saved_manifest!r}:
+        save_manifest(files)
+    raise OSError("manifest publication interrupted")
+
+compile.run_compile_with_fallback = model
+compile.save_compiled_daily = interrupted
+try:
+    compile.main()
+except OSError as failure:
+    assert str(failure) == "manifest publication interrupted"
+else:
+    raise AssertionError("Manifest failure did not interrupt compile")
+manifest = compile.KNOWLEDGE_DIR / "compiled-daily.json"
+assert manifest.exists() is {saved_manifest!r}
+state = compile.load_state()
+assert name not in state["ingested"]
+assert state["total_cost"] == 0
+assert len(state["compile_progress"][name]["completed"]) == len(calls) == 2
+
+compile.save_compiled_daily = save_manifest
+compile.main()
+assert len(calls) == 2
+assert compile.load_compiled_daily()[name] == compile.file_hash(compile.DAILY_DIR / name)
+state = compile.load_state()
+assert state["total_cost"] == 0.5
+assert state["ingested"][name]["cost_usd"] == 0.5
+assert not state["compile_progress"]
+
+compile.main()
+assert len(calls) == 2 and compile.load_state()["total_cost"] == 0.5
+sys.argv[1:] = ["--all"]
+compile.main()
+assert len(calls) == 4 and compile.load_state()["total_cost"] == 1.0
+sys.argv[1:] = ["--file", name]
+compile.main()
+assert len(calls) == 6 and compile.load_state()["total_cost"] == 1.5
+""")
+    assert result.returncode == 0, result.stdout + result.stderr

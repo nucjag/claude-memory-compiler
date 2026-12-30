@@ -12,6 +12,7 @@ _SEPARATOR = "\n\n"
 _GAP = "\n\n[…]\n\n"
 _EXCERPT = "(Excerpt. Open the article for the full text.)\n"
 _MIN_EXCERPT_TEXT = 8
+_MATCHED_EXCERPT_LIMIT = 720
 _FRONTMATTER = re.compile(
     r"\A---[ \t]*\r?\n.*?^(?:---|\.\.\.)[ \t]*(?:\r?\n|$)", re.MULTILINE | re.DOTALL
 )
@@ -32,6 +33,7 @@ class _Article:
     header: str
     content: str
     fence: str
+    fragment: str = ""
 
     @property
     def overhead(self) -> int:
@@ -43,7 +45,7 @@ class _Article:
         return min(len(self.content), len(_EXCERPT) + _MIN_EXCERPT_TEXT)
 
 
-def _load_article(path: Path, knowledge_dir: Path) -> _Article:
+def _load_article(path: Path, knowledge_dir: Path, fragment: str) -> _Article:
     name = path.relative_to(knowledge_dir).as_posix().replace("\n", r"\n").replace("\r", r"\r")
     content = path.read_text(encoding="utf-8")
     fences = {chr(96): 2, "~": 2}
@@ -53,7 +55,7 @@ def _load_article(path: Path, knowledge_dir: Path) -> _Article:
     delimiter = min(fences, key=fences.__getitem__)
     # Ellipsis and clipping cannot create a longer delimiter than the source.
     fence = delimiter * (fences[delimiter] + 1)
-    return _Article(f"### {name}\n", content, fence)
+    return _Article(f"### {name}\n", content, fence, fragment)
 
 
 def _fair_shares(sizes: list[int], budget: int) -> list[int]:
@@ -138,30 +140,64 @@ def _clip(text: str, limit: int) -> str:
     return text[:end].rstrip() + "…"
 
 
-def _excerpt(content: str, terms: set[str], budget: int) -> str:
+def _excerpt(content: str, terms: set[str], budget: int, fragment: str = "") -> str:
     overview, paragraphs = _prose(content)
+
+    def overlap(index: int) -> int:
+        return len(terms.intersection(_WORD.findall(" ".join(paragraphs[index]).casefold())))
+
     if budget < 80:
+        if fragment:
+            return _clip(fragment, budget)
+        if paragraphs:
+            best = max(range(len(paragraphs)), key=overlap)
+            if overlap(best):
+                return _clip("\n".join(filter(None, paragraphs[best])), budget)
         intro = paragraphs[0][1] if paragraphs else "(No prose available.)"
         return _clip(overview or intro, budget)
 
-    pieces = [_clip(overview, budget // 3)] if overview else []
-    if not paragraphs:
-        return _GAP.join(pieces) or "(No prose available.)"
+    pieces = []
+    preferred = ""
+    preferred_parts = []
+    if fragment:
+        # Leave room for other passages when the best section itself needs clipping.
+        preferred = _clip(fragment, min(budget, max(150, budget // 2)))
+        pieces.append(preferred)
+        _, parts = _prose(preferred.rstrip("…"))
+        preferred_parts = [" ".join(passage.split()) for _, passage in parts]
+
+    overview_room = budget // 3
+    if preferred:
+        overview_room = min(overview_room, budget - len(preferred) - len(_GAP))
+    if overview and overview_room >= _MIN_EXCERPT_TEXT and overview not in preferred:
+        pieces.append(_clip(overview, overview_room))
+
+    def already_in_fragment(passage: str) -> bool:
+        normalized = " ".join(passage.split())
+        return any(
+            normalized in part or (len(part) >= 24 and part in normalized)
+            for part in preferred_parts
+        )
+
     selected = {}
-    used = sum(map(len, pieces))
-    # Always include the introduction, then pick the strongest passages.
-    # Emit those passages in document order.
+    used = len(_GAP.join(pieces))
+    # Preserve the introduction in lexical excerpts. For semantic excerpts,
+    # let the other paragraphs compete for the remaining space.
     indices = sorted(
-        range(1, len(paragraphs)),
-        key=lambda index: (
-            -len(terms.intersection(_WORD.findall(" ".join(paragraphs[index]).casefold())))
+        (
+            index
+            for index in range(0 if fragment else 1, len(paragraphs))
+            if not already_in_fragment(paragraphs[index][1])
         ),
+        key=overlap,
+        reverse=True,
     )
-    for index in [0, *indices]:
+    order = indices if fragment or not paragraphs else [0, *indices]
+    for index in order:
         section, passage = paragraphs[index]
         gap = len(_GAP) if pieces or selected else 0
         room = budget - used - gap - (len(section) + 1 if section else 0)
-        if index == 0 and indices:
+        if index == 0 and indices and not fragment:
             room = min(room, budget // 4)
         if room < _MIN_EXCERPT_TEXT:
             continue
@@ -169,7 +205,7 @@ def _excerpt(content: str, terms: set[str], budget: int) -> str:
         selected[index] = snippet
         used += gap + len(snippet) + (len(section) + 1 if section else 0)
 
-    previous_section = ""
+    previous_section = preferred.partition("\n")[0]
     for index, snippet in sorted(selected.items()):
         section = paragraphs[index][0]
         pieces.append(
@@ -179,20 +215,53 @@ def _excerpt(content: str, terms: set[str], budget: int) -> str:
     return _GAP.join(pieces) or "(No prose available.)"
 
 
+def best_excerpt(content: str, query: str) -> str:
+    """Pick a focused passage for retrieval and local reranking."""
+    terms = set(re.findall(r"[^\W_]+", query.casefold()))
+    overview, paragraphs = _prose(content)
+    passages = ["\n".join(filter(None, (heading, paragraph))) for heading, paragraph in paragraphs]
+
+    def overlap(passage: str) -> int:
+        return len(terms.intersection(re.findall(r"[^\W_]+", passage.casefold())))
+
+    best = max(passages, key=overlap, default=overview)
+    if overlap(best):
+        return _clip(best, _MATCHED_EXCERPT_LIMIT)
+
+    # Fall back to the full article for terms in code and other non-prose sections.
+    for match in re.finditer(r"[^\W_]+", content):
+        if match[0].casefold() in terms:
+            start = max(0, match.start() - _MATCHED_EXCERPT_LIMIT // 3)
+            return ("…" if start else "") + _clip(
+                content[start:].strip(), _MATCHED_EXCERPT_LIMIT - 1
+            )
+    return _clip(best or content.strip(), _MATCHED_EXCERPT_LIMIT)
+
+
 def render_related_context(
     related: list[Path],
     knowledge_dir: Path,
     log_text: str,
     max_chars: int = 60_000,
+    *,
+    fragments: dict[Path, str] | None = None,
 ) -> str:
     """Pack ranked articles and labeled excerpts into a shared character budget."""
     if max_chars <= 0:
         return ""
-    articles = [
-        article
-        for path in related
-        if (article := _load_article(path, knowledge_dir)).content.strip()
-    ]
+    fragments = fragments or {}
+    articles = []
+    for path in related:
+        if not path.is_file() or not path.is_relative_to(knowledge_dir):
+            continue
+        if not path.resolve().is_relative_to(knowledge_dir.resolve()):
+            continue
+        try:
+            article = _load_article(path, knowledge_dir, fragments.get(path, ""))
+        except (OSError, UnicodeError):
+            continue
+        if article.content.strip():
+            articles.append(article)
     budget = max_chars + len(_SEPARATOR)
     selected = set()
     # With a tiny budget, choose the largest number of complete headers and snippets.
@@ -217,7 +286,7 @@ def render_related_context(
     for article, quota in zip(included, quotas, strict=True):
         shortened = quota < len(article.content)
         content = (
-            _excerpt(article.content, terms, quota - len(_EXCERPT))
+            _excerpt(article.content, terms, quota - len(_EXCERPT), article.fragment)
             if shortened
             else article.content
         )

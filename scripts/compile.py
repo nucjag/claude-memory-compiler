@@ -24,8 +24,9 @@ import hashlib
 import sys
 from contextlib import nullcontext
 from pathlib import Path
+from uuid import uuid4
 
-from article_context import render_related_context
+import retrieval
 from config import (
     AGENTS_FILE,
     CONCEPTS_DIR,
@@ -33,10 +34,13 @@ from config import (
     DAILY_DIR,
     KNOWLEDGE_DIR,
     PROJECT_DIR,
+    STATE_FILE,
     now_iso,
 )
 from llm_client import run_compile_with_fallback
 from migrate_index import migrate_index
+from topics import split_topics
+from transcript import write_json
 from utils import (
     build_grounding_corpus,
     changed_articles,
@@ -51,10 +55,7 @@ from utils import (
     read_log_text,
     read_wiki_index,
     save_compiled_daily,
-    save_state,
-    select_related_articles,
     snapshot_knowledge,
-    verify_compile,
 )
 from wiki_index import rebuild_index
 
@@ -73,34 +74,12 @@ def _refresh_index(*, migrate: bool = False) -> bool:
     return True
 
 
-async def compile_daily_log(
-    log_path: Path,
-    state: dict,
-    provider_order: str | None,
-    timeout_s: int | None,
-    openai_model: str | None,
-) -> tuple[float, bool, str | None]:
-    """Compile a single daily log into knowledge articles.
-
-    Returns API cost, success status, and the hash of the exact daily content compiled.
-    """
-    if not _refresh_index(migrate=True):
-        return 0.0, False, None
-
-    log_content = log_path.read_text(encoding="utf-8")
-    source_hash = hashlib.sha256(log_content.encode("utf-8")).hexdigest()[:16]
-    schema = AGENTS_FILE.read_text(encoding="utf-8")
+def _compile_prompt(log_name: str, topic: str, schema: str, header: str) -> str:
     wiki_index = read_wiki_index()
-
-    related = select_related_articles(log_content, max_chars=None)
-    related_context = render_related_context(
-        related, KNOWLEDGE_DIR, log_content, max_chars=60_000
-    )
+    _, related_context = retrieval.select(topic)
     all_paths = "\n".join(f"- {p}" for p in list_all_knowledge_articles())
 
-    timestamp = now_iso()
-
-    prompt = f"""You are a knowledge compiler. Your job is to read a daily conversation log
+    return f"""You are a knowledge compiler. Your job is to read a daily conversation log
 and extract knowledge into structured wiki articles.
 
 ## Schema (AGENTS.md)
@@ -126,13 +105,14 @@ Never replace an article based on an excerpt.
 
 ## Daily Log to Compile
 
-**File:** {log_path.name}
+**File:** {log_name}
 
-{log_content}
+{topic}
 
 ## Your Task
 
-Read the daily log above and compile it into wiki articles following the schema exactly.
+Compile only the daily log fragment above into wiki articles following the schema exactly.
+Other topics in the daily log are handled separately. The source remains the original daily file.
 
 ### Rules:
 
@@ -160,11 +140,11 @@ Read the daily log above and compile it into wiki articles following the schema 
    when it still fits. The compiler generates knowledge/index.md from article metadata;
    do not write or edit that file.
 6. **Append to knowledge/log.md** - ALWAYS add a timestamped entry, even when the log was already
-   compiled and nothing needed changing (then write "no new knowledge" in the entry). The entry
-   header must contain `compile | daily/{log_path.name}`. Never finish without it:
+   compiled and nothing needed changing (then write "no new knowledge" in the entry). Append
+   this exact header once, with the pass identifier, after the articles have been saved:
    ```
-   ## [{timestamp}] compile | daily/{log_path.name}
-   - Source: daily/{log_path.name}
+   {header}
+   - Source: daily/{log_name}
    - Articles created: [[concepts/x]], [[concepts/y]]
    - Articles updated: [[concepts/z]] (if any)
    ```
@@ -195,48 +175,93 @@ Read the daily log above and compile it into wiki articles following the schema 
 - Sources section should cite the daily log with specific claims extracted
 """
 
-    before = snapshot_knowledge()
-    before_log = read_log_text()
-    result = await run_compile_with_fallback(
-        prompt=prompt,
-        cwd=ROOT_DIR,
-        root_dir=ROOT_DIR,
-        provider_order=provider_order,
-        timeout_s=timeout_s,
-        openai_model=openai_model,
-    )
-    if not result.ok:
-        print(f"  Error ({result.error_type}): {result.error}")
+async def compile_daily_log(
+    log_path: Path,
+    state: dict,
+    provider_order: str | None,
+    timeout_s: int | None,
+    openai_model: str | None,
+) -> tuple[float, bool, str | None]:
+    """Checkpoint each verified topic and return the hash after all topics finish."""
+    if not _refresh_index(migrate=True):
         return 0.0, False, None
-    print(f"  Provider: {result.provider}")
-    if result.cost_usd > 0:
-        print(f"  Cost: ${result.cost_usd:.4f}")
 
-    verified, reason = verify_compile(before, before_log, log_path.name)
-    if not verified:
-        print(f"  Error (COMPILE_INCOMPLETE): {reason}; session {result.subtype or 'unknown'}, {result.num_turns} turns")
-        return result.cost_usd, False, None
-    print(f"  Verified: {reason}")
+    source = log_path.read_bytes()
+    source_hash = hashlib.sha256(source).hexdigest()[:16]
+    log_content = source.decode("utf-8")
+    topics = split_topics(log_content)
+    schema = AGENTS_FILE.read_text(encoding="utf-8")
+    fingerprints = [hashlib.sha256(topic.encode("utf-8")).hexdigest() for topic in topics]
+    pending = state.setdefault("compile_progress", {})
+    progress = pending.get(log_path.name, {})
+    completed = progress.get("completed", [])
+    log_lines = set(read_log_text().splitlines())
+    if progress.get("topics") != fingerprints or not all(entry["header"] in log_lines for entry in completed):
+        completed = []
+    pending[log_path.name] = {"topics": fingerprints, "completed": completed}
 
-    ungrounded = find_ungrounded_identifiers(changed_articles(before), build_grounding_corpus(log_content))
-    for article, identifier in ungrounded:
-        print(f"  UNGROUNDED: {article}: `{identifier}` is in neither the log nor the project files")
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    cost = 0.0
+    grounding_corpus = None
+    for number, topic in enumerate(topics[len(completed):], start=len(completed) + 1):
+        print(f"  Topic {number}/{len(topics)}")
+        header = f"## [{now_iso()}] compile | daily/{log_path.name} (topic {number}/{len(topics)}, {uuid4().hex})"
+        prompt = _compile_prompt(log_path.name, topic, schema, header)
+        before = snapshot_knowledge()
+        before_log = read_log_text()
+        result = await run_compile_with_fallback(
+            prompt=prompt,
+            cwd=ROOT_DIR,
+            root_dir=ROOT_DIR,
+            provider_order=provider_order,
+            timeout_s=timeout_s,
+            openai_model=openai_model,
+        )
+        cost += result.cost_usd
+        if not result.ok:
+            print(f"  Error ({result.error_type}): {result.error}")
+            return cost, False, None
+        print(f"  Provider: {result.provider}")
+        if result.cost_usd > 0:
+            print(f"  Cost: ${result.cost_usd:.4f}")
 
-    if not _refresh_index():
-        return result.cost_usd, False, None
+        after_log = read_log_text()
+        appended = after_log[len(before_log):]
+        at_line_boundary = not before_log or before_log.endswith("\n") or appended.startswith("\n")
+        if not after_log.startswith(before_log) or not at_line_boundary or appended.splitlines().count(header) != 1:
+            print(f"  Error (COMPILE_INCOMPLETE): log.md has no unique new entry for topic {number}")
+            return cost, False, None
 
-    # Update state
-    rel_path = log_path.name
-    state.setdefault("ingested", {})[rel_path] = {
+        changed = changed_articles(before)
+        print(f"  Verified: log entry present, {len(changed)} article(s) created or changed")
+        if changed:
+            if grounding_corpus is None:
+                grounding_corpus = build_grounding_corpus(log_content)
+            for article, identifier in find_ungrounded_identifiers(changed, grounding_corpus):
+                print(f"  UNGROUNDED: {article}: `{identifier}` is in neither the log nor the project files")
+
+        if not _refresh_index():
+            return cost, False, None
+
+        completed.append({"header": header, "cost_usd": result.cost_usd, "provider": result.provider})
+        write_json(STATE_FILE, state)
+
+    return cost, True, source_hash
+
+
+def _finish_compile(state: dict, log_name: str, source_hash: str) -> None:
+    """Record cost and clear topic checkpoints after the manifest is published."""
+    completed = state["compile_progress"][log_name]["completed"]
+    total_cost = sum(entry["cost_usd"] for entry in completed)
+    state.setdefault("ingested", {})[log_name] = {
         "hash": source_hash,
         "compiled_at": now_iso(),
-        "cost_usd": result.cost_usd,
-        "provider": result.provider,
+        "cost_usd": total_cost,
+        "provider": completed[-1]["provider"],
     }
-    state["total_cost"] = state.get("total_cost", 0.0) + result.cost_usd
-    save_state(state)
-
-    return result.cost_usd, True, source_hash
+    state["total_cost"] = state.get("total_cost", 0.0) + total_cost
+    del state["compile_progress"][log_name]
+    write_json(STATE_FILE, state)
 
 
 def main():
@@ -273,9 +298,10 @@ def _run(args: argparse.Namespace) -> None:
             to_compile = all_logs
         else:
             to_compile = []
+            pending = state.get("compile_progress", {})
             for log_path in all_logs:
                 rel = log_path.name
-                if compiled_daily.get(rel) != file_hash(log_path):
+                if rel in pending or compiled_daily.get(rel) != file_hash(log_path):
                     to_compile.append(log_path)
 
     if not to_compile:
@@ -309,12 +335,13 @@ def _run(args: argparse.Namespace) -> None:
             )
         )
         total_cost += cost
-        if not ok:
+        if not ok or compiled_hash is None:
             failed_files.append(log_path.name)
             print("  Failed.")
         else:
             compiled_daily[log_path.name] = compiled_hash
             save_compiled_daily(compiled_daily)
+            _finish_compile(state, log_path.name, compiled_hash)
             succeeded += 1
             print("  Done.")
 
