@@ -82,7 +82,15 @@ The schema that tells the LLM how to compile and maintain the knowledge base. Th
 
 ### `knowledge/index.md` - Master Catalog
 
-A table listing every knowledge article. This is the primary retrieval mechanism - the LLM reads this FIRST when answering any query, then selects relevant articles to read in full.
+Python generates this catalog from every Markdown file under `knowledge/` except
+the root `index.md` and `log.md`. Nested indexes such as `personalos/index.md`
+are articles. Never edit the generated catalog by hand or add rows from a model.
+Write a concise one-line `summary` and an `index_section` in each article's YAML.
+Use an existing section when possible. An empty string selects the initial table.
+Keep summaries accurate when facts change. Check existing titles and aliases
+before adding a new article.
+
+A table lists every knowledge article. This is the primary retrieval mechanism - the LLM reads this FIRST when answering any query, then selects relevant articles to read in full.
 
 Format:
 
@@ -125,6 +133,8 @@ One article per atomic piece of knowledge. These are facts, patterns, decisions,
 ```markdown
 ---
 title: "Concept Name"
+summary: "What this concept explains and when to use it"
+index_section: "Concepts"
 aliases: [alternate-name, abbreviation]
 tags: [domain, topic]
 sources:
@@ -163,6 +173,8 @@ Cross-cutting synthesis linking 2+ concepts. Created when a conversation reveals
 ```markdown
 ---
 title: "Connection: X and Y"
+summary: "How X affects Y"
+index_section: "Connections"
 connects:
   - "concepts/concept-x"
   - "concepts/concept-y"
@@ -199,6 +211,8 @@ Filed answers from queries. Every complex question answered by the system can be
 ```markdown
 ---
 title: "Q: Original Question"
+summary: "One sentence summarizing the answer"
+index_section: "Q&A"
 question: "The exact question asked"
 consulted:
   - "concepts/article-1"
@@ -238,7 +252,7 @@ When processing a daily log:
    - If an existing concept article covers this topic: UPDATE it with new information, add the daily log as a source
    - If it's a new topic: CREATE a new `concepts/` article
 5. If the log reveals a non-obvious connection between 2+ existing concepts: CREATE a `connections/` article
-6. UPDATE `knowledge/index.md` with new/modified entries
+6. Update article metadata. Python rebuilds `knowledge/index.md` after processing.
 7. APPEND to `knowledge/log.md`
 
 **Important guidelines:**
@@ -259,13 +273,13 @@ When processing a daily log:
 2. Based on the question, identify 3-10 relevant articles from the index
 3. Read those articles in full
 4. Synthesize an answer with `[[wikilink]]` citations
-5. If `--file-back` is specified: create a `knowledge/qa/` article and update index.md and log.md
+5. If `--file-back` is specified: create a `knowledge/qa/` article with summary and section, and update log.md. Python rebuilds index.md
 
 **Why this works without RAG:** At personal knowledge base scale (50-500 articles), the LLM reading a structured index outperforms cosine similarity. The LLM understands what the question is really asking and selects pages accordingly. Embeddings find similar words; the LLM finds relevant concepts.
 
 ### 3. Lint (Health Checks)
 
-Seven checks, run periodically:
+Checks include the following.
 
 1. **Broken links** - `[[wikilinks]]` pointing to non-existent articles
 2. **Orphan pages** - Articles with zero inbound links from other articles
@@ -274,6 +288,7 @@ Seven checks, run periodically:
 5. **Contradictions** - Conflicting claims across articles (requires LLM judgment)
 6. **Missing backlinks** - A links to B but B doesn't link back to A
 7. **Sparse articles** - Below 200 words, likely incomplete
+8. **Index integrity** - Each article needs one row. Missing or invalid targets and duplicate rows are errors. Shared titles and aliases need human review.
 
 Output: a markdown report with severity levels (error, warning, suggestion).
 
@@ -406,7 +421,7 @@ async for message in query(
 ):
 ```
 
-- Builds a prompt with: AGENTS.md schema, current index, all existing articles, and the daily log
+- Builds a prompt with: AGENTS.md schema, current index, article paths, selected related articles, and the daily log
 - Claude reads the daily log, decides what concepts to extract, and writes files directly
 - `permission_mode="acceptEdits"` auto-approves all file operations
 - Incremental: tracks SHA-256 hashes of daily logs in `state.json`, skips unchanged files
@@ -422,7 +437,7 @@ uv run python scripts/compile.py --dry-run
 
 ### query.py - Index-Guided Retrieval
 
-Loads the entire knowledge base into context (index + all articles). No RAG.
+Selects links using the index, then reads the selected articles.
 
 At personal KB scale (50-500 articles), the LLM reading a structured index outperforms vector similarity. The LLM understands what you're really asking; cosine similarity just finds similar words.
 
@@ -501,7 +516,7 @@ No API key needed - uses Claude Code's built-in credentials at `~/.claude/.crede
 
 ### Additional Article Types
 
-Add directories like `people/`, `projects/`, `tools/` to `knowledge/`. Define the article format in this file (AGENTS.md) and update `utils.py`'s `list_wiki_articles()` to include them.
+Add directories like `people/`, `projects/`, `tools/` to `knowledge/`. Define their article format here. Python discovers the Markdown files recursively.
 
 ### Obsidian Integration
 

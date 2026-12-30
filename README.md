@@ -48,7 +48,7 @@ Conversation -> SessionEnd/PreCompact hooks -> flush.py extracts knowledge
 - **flush.py** asks the configured provider what to save from each new part of the conversation, and, only with `CLAUDE_WIKI_AUTO_COMPILE=1`, triggers end-of-day compilation after 6 PM
 - **compile.py** turns daily logs into organized concept articles with cross-references (triggered automatically or run manually)
 - **query.py** answers questions using index-guided retrieval (no RAG needed at personal scale)
-- **lint.py** runs 7 health checks (broken links, orphans, contradictions, staleness)
+- **lint.py** checks index coverage, title and alias collisions, broken links, orphans, contradictions and staleness
 - `lint.py` exit codes: `0` no errors (warnings are non-blocking), `1` wiki lint errors, `2` technical execution failure.
 - Successful daily compilations are recorded by content hash in the tracked `.wiki/knowledge/compiled-daily.json` manifest; `wiki-memory freshness` checks that every current daily file matches it.
 
@@ -95,6 +95,39 @@ flush log reports a partial write, back up the affected daily file and the
 pending state before inspecting the reported byte offset. Restore the daily
 file to its last complete entry or recover the full interrupted write, then
 retry the flush. Do not discard the pending state to bypass the check.
+
+### Rebuild the catalog without an LLM
+
+The catalog is generated from Markdown files under `knowledge/`. Only the top-level
+`index.md` and `log.md` are excluded. Use the same project and wiki roots as for compile.
+For an older wiki, review the metadata migration before deploying the new version.
+
+```bash
+uv run python scripts/migrate_index.py          # preview legacy metadata import
+uv run python scripts/migrate_index.py --apply  # copy descriptions and sections into articles
+uv run python scripts/wiki_index.py             # rebuild the catalog
+uv run python scripts/lint.py --structural-only
+```
+
+Keep a backup of the old index until the migration has run. Compilation and
+`query --file-back` also import legacy rows before the first rebuild. Article
+metadata takes precedence over legacy values. Missing sources and dates are
+imported from the old table. Malformed rows stop the import. Resolve the reported
+problem and rerun it. The import preserves fields already written.
+
+Compile, file-back, migration and rebuild share `.runtime/wiki-index.lock`.
+Avoid editing articles manually during migration. A concurrent change detected
+before replacement stops the import.
+After migration edit
+`summary`, `index_section`, `sources` and `updated` in article frontmatter.
+A missing summary falls back to the article title. Use `index_section: ""` for
+the table before the first section. Compilation and saved Q&A refresh the catalog
+automatically. Rebuild it explicitly after moving or merging articles by hand.
+
+Structural lint compares the catalog to the files on disk. It reports missing
+rows, duplicate rows and stale targets as errors. Matching titles or aliases
+are warnings. Review the sources before merging pages and redirect incoming links.
+The compiler does not delete articles automatically.
 
 ## Key Commands
 
@@ -168,3 +201,13 @@ Karpathy's insight: at personal scale (50-500 articles), the LLM reading a struc
 ## Technical Reference
 
 See **[AGENTS.md](AGENTS.md)** for the complete technical reference: article formats, hook architecture, script internals, cross-platform details, costs, and customization options. AGENTS.md is designed to give an AI agent everything it needs to understand, modify, or rebuild the system.
+
+
+## Local checks
+
+Run tests inside the project environment so that the test runner can import PyYAML.
+
+```bash
+uv run --locked --with pytest python -m pytest -q
+uv run --locked ruff check --no-fix .
+```

@@ -22,6 +22,7 @@ import argparse
 import asyncio
 import hashlib
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 from config import (
@@ -34,14 +35,16 @@ from config import (
     now_iso,
 )
 from llm_client import run_compile_with_fallback
+from migrate_index import migrate_index
 from utils import (
     build_grounding_corpus,
     changed_articles,
     enforce_backlinks,
     file_hash,
     find_ungrounded_identifiers,
+    index_write_lock,
+    list_all_knowledge_articles,
     list_raw_files,
-    list_wiki_articles,
     load_compiled_daily,
     load_state,
     read_log_text,
@@ -52,9 +55,21 @@ from utils import (
     snapshot_knowledge,
     verify_compile,
 )
+from wiki_index import rebuild_index
 
 # ── Paths for the LLM to use ──────────────────────────────────────────
 ROOT_DIR = PROJECT_DIR
+
+
+def _refresh_index(*, migrate: bool = False) -> bool:
+    try:
+        if migrate:
+            migrate_index(apply=True)
+        rebuild_index()
+    except (OSError, ValueError) as exc:
+        print(f"Error (INDEX_REBUILD_FAILED): {exc}", file=sys.stderr)
+        return False
+    return True
 
 
 async def compile_daily_log(
@@ -68,6 +83,9 @@ async def compile_daily_log(
 
     Returns API cost, success status, and the hash of the exact daily content compiled.
     """
+    if not _refresh_index(migrate=True):
+        return 0.0, False, None
+
     log_content = log_path.read_text(encoding="utf-8")
     source_hash = hashlib.sha256(log_content.encode("utf-8")).hexdigest()[:16]
     schema = AGENTS_FILE.read_text(encoding="utf-8")
@@ -80,7 +98,7 @@ async def compile_daily_log(
         f"### {p.relative_to(KNOWLEDGE_DIR).as_posix()}\n```markdown\n{p.read_text(encoding='utf-8')}\n```"
         for p in related
     )
-    all_paths = "\n".join(f"- {p}" for p in list_wiki_articles())
+    all_paths = "\n".join(f"- {p}" for p in list_all_knowledge_articles())
 
     timestamp = now_iso()
 
@@ -120,7 +138,10 @@ Read the daily log above and compile it into wiki articles following the schema 
 
 1. **Extract key concepts** - Identify as many distinct concepts as the log actually supports
    (often 1-4); do not split or pad topics to reach a number
-2. **Create concept articles** in `knowledge/concepts/` - One .md file per concept
+2. **Reuse articles before creating new ones** - Search existing article titles and aliases
+   across knowledge/ for the same concept, even if the wording or filename differs. Update
+   the matching article in place. Create a file in `knowledge/concepts/` only for a distinct
+   concept; keep one article per concept.
    - Use the exact article format from AGENTS.md (YAML frontmatter + sections)
    - Include `sources:` in frontmatter pointing to the daily log file
    - Use `[[concepts/slug]]` wikilinks to link to related concepts
@@ -134,16 +155,15 @@ Read the daily log above and compile it into wiki articles following the schema 
    - Before finishing, run Grep over {KNOWLEDGE_DIR} for the key terms of this log (file names,
      identifiers, error codes, component names) and open every article that matches; update it if
      the log adds to it. Do not rely only on the articles included above
-5. **Update knowledge/index.md** - ONE row per article across the whole file
-   - New article: add a row to the fitting existing section's table. Updated article: edit its
-     existing row in place (summary, sources, date) - never append a second row for it or a new
-     section repeating articles that are already listed
-   - Each entry: `| [[path/slug]] | One-line summary | source-file | {timestamp[:10]} |`
+5. **Maintain article metadata** - Include a concise one-line YAML `summary` and a YAML
+   `index_section` for each article you create or update. Preserve the existing section
+   when it still fits. The compiler generates knowledge/index.md from article metadata;
+   do not write or edit that file.
 6. **Append to knowledge/log.md** - ALWAYS add a timestamped entry, even when the log was already
    compiled and nothing needed changing (then write "no new knowledge" in the entry). The entry
    header must contain `compile | daily/{log_path.name}`. Never finish without it:
    ```
-   ## [{timestamp}] compile | {log_path.name}
+   ## [{timestamp}] compile | daily/{log_path.name}
    - Source: daily/{log_path.name}
    - Articles created: [[concepts/x]], [[concepts/y]]
    - Articles updated: [[concepts/z]] (if any)
@@ -154,7 +174,6 @@ Read the daily log above and compile it into wiki articles following the schema 
 ### File paths:
 - Write concept articles to: {CONCEPTS_DIR}
 - Write connection articles to: {CONNECTIONS_DIR}
-- Update index at: {KNOWLEDGE_DIR / 'index.md'}
 - Append log at: {KNOWLEDGE_DIR / 'log.md'}
 
 ### Grounding rules (highest priority):
@@ -203,6 +222,9 @@ Read the daily log above and compile it into wiki articles following the schema 
     for article, identifier in ungrounded:
         print(f"  UNGROUNDED: {article}: `{identifier}` is in neither the log nor the project files")
 
+    if not _refresh_index():
+        return result.cost_usd, False, None
+
     # Update state
     rel_path = log_path.name
     state.setdefault("ingested", {})[rel_path] = {
@@ -226,14 +248,13 @@ def main():
     parser.add_argument("--openai-model", type=str, help="OpenAI model for fallback, default gpt-5.4")
     parser.add_argument("--timeout", type=int, help="Per-provider timeout in seconds")
     args = parser.parse_args()
+    with nullcontext() if args.dry_run else index_write_lock():
+        _run(args)
 
+
+def _run(args: argparse.Namespace) -> None:
     state = load_state()
     compiled_daily = load_compiled_daily()
-    if not args.dry_run:
-        # Persist one-time migration from the local runtime state before work;
-        # each subsequently successful file updates this manifest independently.
-        save_compiled_daily(compiled_daily)
-
     # Determine which files to compile
     if args.file:
         target = Path(args.file)
@@ -258,6 +279,10 @@ def main():
                     to_compile.append(log_path)
 
     if not to_compile:
+        if not args.dry_run:
+            if not _refresh_index(migrate=True):
+                sys.exit(2)
+            save_compiled_daily(compiled_daily)
         print("Nothing to compile - all daily logs are up to date.")
         return
 
@@ -297,7 +322,7 @@ def main():
         updated_files = enforce_backlinks()
         print(f"\nBacklink enforcement complete. Updated {updated_files} article(s).")
 
-    articles = list_wiki_articles()
+    articles = list_all_knowledge_articles()
     print(f"\nCompilation complete. Total cost: ${total_cost:.2f}")
     print(f"Knowledge base: {len(articles)} articles")
     if failed_files:

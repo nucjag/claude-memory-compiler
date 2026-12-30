@@ -5,6 +5,8 @@ import json
 import math
 import re
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from config import (
@@ -16,8 +18,19 @@ from config import (
     KNOWLEDGE_DIR,
     PROJECT_DIR,
     QA_DIR,
+    STATE_DIR,
     STATE_FILE,
 )
+from transcript import file_lock
+
+
+@contextmanager
+def index_write_lock() -> Iterator[None]:
+    """Serialize CLI writers from reading the catalog through publishing the new one."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with file_lock(STATE_DIR / "wiki-index.lock"):
+        yield
+
 
 # ── State management ──────────────────────────────────────────────────
 
@@ -91,7 +104,12 @@ def extract_wikilinks(content: str) -> list[str]:
 def wiki_article_exists(link: str) -> bool:
     """Check if a wikilinked article exists on disk."""
     path = KNOWLEDGE_DIR / f"{link}.md"
-    return path.exists()
+    root = KNOWLEDGE_DIR.resolve()
+    return (
+        root.is_relative_to(KNOWLEDGE_DIR.parent.resolve())
+        and path.is_file()
+        and path.resolve().is_relative_to(root)
+    )
 
 
 # ── Wiki content helpers ──────────────────────────────────────────────
@@ -107,21 +125,18 @@ def read_all_wiki_content() -> str:
     """Read index + all wiki articles into a single string for context."""
     parts = [f"## INDEX\n\n{read_wiki_index()}"]
 
-    for subdir in [CONCEPTS_DIR, CONNECTIONS_DIR, QA_DIR]:
-        if not subdir.exists():
-            continue
-        for md_file in sorted(subdir.glob("*.md")):
-            rel = md_file.relative_to(KNOWLEDGE_DIR)
-            content = md_file.read_text(encoding="utf-8")
-            parts.append(f"## {rel}\n\n{content}")
+    for article in list_wiki_articles():
+        rel = article.relative_to(KNOWLEDGE_DIR)
+        content = article.read_text(encoding="utf-8")
+        parts.append(f"## {rel}\n\n{content}")
 
     return "\n\n---\n\n".join(parts)
 
 
 def list_wiki_articles() -> list[Path]:
-    """List all wiki article files."""
+    """List articles in the three standard top-level wiki sections."""
     articles = []
-    for subdir in [CONCEPTS_DIR, CONNECTIONS_DIR, QA_DIR]:
+    for subdir in (CONCEPTS_DIR, CONNECTIONS_DIR, QA_DIR):
         if subdir.exists():
             articles.extend(sorted(subdir.glob("*.md")))
     return articles
@@ -132,11 +147,15 @@ def list_all_knowledge_articles() -> list[Path]:
     if not KNOWLEDGE_DIR.exists():
         return []
     articles = []
+    root = KNOWLEDGE_DIR.resolve()
+    if not root.is_relative_to(KNOWLEDGE_DIR.parent.resolve()):
+        return []
     for md_file in sorted(KNOWLEDGE_DIR.rglob("*.md")):
         rel = md_file.relative_to(KNOWLEDGE_DIR)
         if rel.as_posix() in {"index.md", "log.md"}:
             continue
-        articles.append(md_file)
+        if md_file.is_file() and md_file.resolve().is_relative_to(root):
+            articles.append(md_file)
     return articles
 
 
@@ -291,7 +310,7 @@ def select_related_articles(log_text: str, n: int = 8, max_chars: int = 60_000) 
     Deterministic and model-free: words are weighted by inverse document frequency
     over all articles, words present in more than 30% of articles are ignored.
     """
-    articles = list_wiki_articles()
+    articles = list_all_knowledge_articles()
     if not articles:
         return []
 
@@ -331,10 +350,11 @@ def select_related_articles(log_text: str, n: int = 8, max_chars: int = 60_000) 
 
 def snapshot_knowledge() -> dict[str, str]:
     """Hash of index.md, log.md and every article, keyed by path relative to knowledge/."""
-    snap: dict[str, str] = {}
-    for md_file in KNOWLEDGE_DIR.rglob("*.md") if KNOWLEDGE_DIR.exists() else []:
-        snap[md_file.relative_to(KNOWLEDGE_DIR).as_posix()] = file_hash(md_file)
-    return snap
+    articles = list_all_knowledge_articles()
+    for name in ("index", "log"):
+        if wiki_article_exists(name):
+            articles.append(KNOWLEDGE_DIR / f"{name}.md")
+    return {path.relative_to(KNOWLEDGE_DIR).as_posix(): file_hash(path) for path in articles}
 
 
 def read_log_text() -> str:
@@ -360,8 +380,8 @@ def verify_compile(before: dict[str, str], before_log: str, log_name: str) -> tu
     ]
     if not headers:
         return False, f"log.md has no new compile entry for {stem}"
-    changed = [k for k, v in after.items() if k != "log.md" and before.get(k) != v]
-    return True, f"log entry present, {len(changed)} article/index file(s) created or changed"
+    changed = [k for k, v in after.items() if k not in {"index.md", "log.md"} and before.get(k) != v]
+    return True, f"log entry present, {len(changed)} article(s) created or changed"
 
 
 # ── Grounding check: identifiers in articles must exist in the sources ─

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Generate the wiki index from article metadata, including custom subdirectories.
+  Import existing descriptions and sections during migration. Structural lint now
+  reports catalog gaps, invalid targets, repeated rows and title or alias collisions.
+
 - `flush.py --append-daily` writes a prepared Markdown summary from stdin under
   the same daily lock as the session hooks, without calling a model.
 

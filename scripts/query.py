@@ -18,18 +18,22 @@ import logging
 import os
 import re
 import sys
+from contextlib import nullcontext
 
 from config import CLAUDE_MODEL, KNOWLEDGE_DIR, PROJECT_DIR, QA_DIR, now_iso
 from llm_client import _provider_order, _run_codex
+from migrate_index import migrate_index
 from utils import (
     enforce_backlinks,
     extract_wikilinks,
-    list_wiki_articles,
+    index_write_lock,
+    list_all_knowledge_articles,
     load_state,
     read_wiki_index,
     save_state,
     wiki_article_exists,
 )
+from wiki_index import rebuild_index
 
 ROOT_DIR = PROJECT_DIR
 logger = logging.getLogger(__name__)
@@ -142,8 +146,12 @@ async def run_query(question: str, file_back: bool = False) -> tuple[str, int, i
         query,
     )
 
+    if file_back:
+        migrate_index(apply=True)
+        rebuild_index()
+
     index_content = read_wiki_index()
-    total_articles = len(list_wiki_articles())
+    total_articles = len(list_all_knowledge_articles())
     selected_links = await _select_relevant_links(question, index_content)
 
     selected_content = _article_context(selected_links)
@@ -151,7 +159,7 @@ async def run_query(question: str, file_back: bool = False) -> tuple[str, int, i
 
     tools = []
     if file_back:
-        tools.extend(["Write", "Edit"])
+        tools.extend(["Read", "Glob", "Grep", "Write", "Edit"])
 
     file_back_instructions = ""
     if file_back:
@@ -161,11 +169,13 @@ async def run_query(question: str, file_back: bool = False) -> tuple[str, int, i
 ## File Back Instructions
 
 After answering, do the following:
-1. Create a Q&A article at {QA_DIR}/ with the filename being a slugified version
-   of the question (e.g., knowledge/qa/how-to-handle-auth-redirects.md)
-2. Use the Q&A article format from the schema (frontmatter with title, question,
-   consulted articles, filed date)
-3. Update {KNOWLEDGE_DIR / 'index.md'} with a new row for this Q&A article
+1. Search existing Q&A article titles and aliases for a matching question; update the
+   matching article in place. Only when there is no match, create a Q&A article at {QA_DIR}/
+   with a slugified version of the question as the filename.
+2. Use the Q&A article format from the schema (YAML frontmatter with title, question,
+   consulted articles, filed date). Include a one-line YAML `summary` and an
+   `index_section` such as `Q&A`. Preserve an existing section when it still fits.
+3. The compiler generates knowledge/index.md from metadata; do not write or edit that file.
 4. Append to {KNOWLEDGE_DIR / 'log.md'}:
    ## [{timestamp}] query (filed) | question summary
    - Question: {question}
@@ -219,9 +229,16 @@ the selected wiki articles below.
                             answer += block.text
                 elif isinstance(message, ResultMessage):
                     cost = message.total_cost_usd or 0.0
+                    if file_back and message.is_error:
+                        raise RuntimeError(f"Q&A file-back session ended with {message.subtype}")
     except Exception as exc:
+        if file_back:
+            raise
         logger.debug("Knowledge base answer generation failed", exc_info=True)
         answer = f"Error querying knowledge base: {exc}"
+
+    if file_back:
+        rebuild_index()
 
     # Update state
     state = load_state()
@@ -247,7 +264,11 @@ def main():
         help="File the answer back into the knowledge base as a Q&A article",
     )
     args = parser.parse_args()
+    with index_write_lock() if args.file_back else nullcontext():
+        _run(args)
 
+
+def _run(args: argparse.Namespace) -> None:
     print(f"Question: {args.question}")
     print(f"File back: {'yes' if args.file_back else 'no'}")
     print("-" * 60)
