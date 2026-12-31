@@ -32,6 +32,8 @@
 - Publish daily updates by atomic replacement and recover a completed write after
   an interruption before the checkpoint.
 - Clean up Ruff findings across the CLI scripts and log provider failures at debug level.
+- Capture Codex CLI stderr in a temporary file to avoid failures when nonblocking
+  writes fill the stderr pipe. Keep the last 1,000 characters in error messages.
 
 ## 2026-10-17
 

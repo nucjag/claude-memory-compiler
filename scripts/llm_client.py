@@ -5,7 +5,9 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 import tomllib
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,7 @@ from typing import Any
 from config import CLAUDE_MODEL, ROOT_DIR
 
 DEFAULT_CODEX_MODEL = "gpt-5.6-sol"
+CODEX_STDERR_TAIL_CHARS = 1000
 logger = logging.getLogger(__name__)
 
 def isolated_session_options(stderr_lines: list[str]) -> dict[str, Any]:
@@ -155,19 +158,26 @@ async def _run_codex(prompt: str, cwd: Path, *, writable: bool) -> LLMResult:
                "--sandbox", "workspace-write" if writable else "read-only",
                "-C", str(cwd), "-"]
     env = {**os.environ, "CLAUDE_INVOKED_BY": "memory_compiler"}
-    process = await asyncio.create_subprocess_exec(
-        *command, stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        env=env,
-    )
-    try:
-        stdout, stderr = await process.communicate(prompt.encode("utf-8"))
-    except asyncio.CancelledError:
-        process.kill()
-        await process.communicate()
-        raise
-    if process.returncode:
-        raise RuntimeError(f"codex exec exited {process.returncode}: {stderr.decode('utf-8', 'replace')[-1000:]}")
+    # Codex can put stderr in nonblocking mode and hit EAGAIN on a full pipe.
+    with tempfile.TemporaryFile(buffering=0) as stderr_file:
+        process = await asyncio.create_subprocess_exec(
+            *command, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=stderr_file,
+            env=env,
+        )
+        try:
+            stdout, _ = await process.communicate(prompt.encode("utf-8"))
+        except asyncio.CancelledError:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.communicate()
+            raise
+        if process.returncode:
+            tail_bytes = 4 * CODEX_STDERR_TAIL_CHARS  # Maximum UTF-8 width per character.
+            size = stderr_file.seek(0, os.SEEK_END)
+            stderr_file.seek(max(0, size - tail_bytes))
+            tail = stderr_file.read(tail_bytes).decode("utf-8", "replace")[-CODEX_STDERR_TAIL_CHARS:]
+            raise RuntimeError(f"codex exec exited {process.returncode}: {tail}")
     result = stdout.decode("utf-8", "replace").strip()
     if not result:
         raise RuntimeError("codex exec returned an empty response")
