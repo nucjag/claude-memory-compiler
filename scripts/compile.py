@@ -21,7 +21,9 @@ os.environ.setdefault("CLAUDE_INVOKED_BY", "memory_compiler")
 import argparse
 import asyncio
 import hashlib
+import re
 import sys
+from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
 from uuid import uuid4
@@ -130,16 +132,31 @@ Other topics in the daily log are handled separately. The source remains the ori
    relationships between 2+ existing concepts
 4. **Update existing articles** if this log adds new information to concepts already in the wiki
    - Read the existing article, add the new information, add the source to frontmatter
-   - When the log changes a fact the article already states, rewrite that statement in place -
+   - When the log corrects an inaccurate factual statement, rewrite that statement in place -
      never keep the old and the new version side by side
    - Before finishing, run Grep over {KNOWLEDGE_DIR} for the key terms of this log (file names,
      identifiers, error codes, component names) and open every article that matches; update it if
      the log adds to it. Do not rely only on the articles included above
-5. **Maintain article metadata** - Include a concise one-line YAML `summary` and a YAML
+5. **Preserve decision history and evidence**
+   - Distinguish reported facts, proposals, explicit decisions, conditional agreement, refusal,
+     intention, completed result, and open question. Keep the speaker and chronology clear.
+   - An acknowledgment of information is not consent. Record agreement only when the owner clearly
+     accepts the proposal and its stated conditions. Preserve explicit refusal and unresolved status.
+   - When the owner changes, cancels, or withdraws a decision, state the current decision or status
+     and preserve the former decision as history, including their order in time.
+   - Include the reason and conditions only when the source states them. Do not invent a reason,
+     source, condition, assent, or cancellation. Link to the exact session heading and source file
+     when available. If the source is unclear, retain the uncertainty.
+   - A corrected inaccurate factual statement is not decision history. Keep previous decisions only
+     when the source records an actual change, cancellation, or withdrawal.
+   - Keep goals, intentions, and results distinct. Preserve the measured value, time, and source.
+     A measurement at another time cannot establish that a goal was met. State when the relevant
+     measurement is absent.
+6. **Maintain article metadata** - Include a concise one-line YAML `summary` and a YAML
    `index_section` for each article you create or update. Preserve the existing section
    when it still fits. The compiler generates knowledge/index.md from article metadata;
    do not write or edit that file.
-6. **Append to knowledge/log.md** - ALWAYS add a timestamped entry, even when the log was already
+7. **Append to knowledge/log.md** - ALWAYS add a timestamped entry, even when the log was already
    compiled and nothing needed changing (then write "no new knowledge" in the entry). Append
    this exact header once, with the pass identifier, after the articles have been saved:
    ```
@@ -148,7 +165,7 @@ Other topics in the daily log are handled separately. The source remains the ori
    - Articles created: [[concepts/x]], [[concepts/y]]
    - Articles updated: [[concepts/z]] (if any)
    ```
-7. **Maintain bidirectional links when practical** - when adding `[[target]]` links, prefer also
+8. **Maintain bidirectional links when practical** - when adding `[[target]]` links, prefer also
    adding reciprocal links in the target article's Related Concepts section
 
 ### File paths:
@@ -194,10 +211,11 @@ async def compile_daily_log(
     fingerprints = [hashlib.sha256(topic.encode("utf-8")).hexdigest() for topic in topics]
     pending = state.setdefault("compile_progress", {})
     progress = pending.get(log_path.name, {})
-    completed = progress.get("completed", [])
-    log_lines = set(read_log_text().splitlines())
-    if progress.get("topics") != fingerprints or not all(entry["header"] in log_lines for entry in completed):
-        completed = []
+    if not isinstance(progress, dict):
+        progress = {}
+    completed = _verified_completed_prefix(
+        progress, fingerprints, log_path.name, read_log_text()
+    )
     pending[log_path.name] = {"topics": fingerprints, "completed": completed}
 
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -243,10 +261,65 @@ async def compile_daily_log(
         if not _refresh_index():
             return cost, False, None
 
-        completed.append({"header": header, "cost_usd": result.cost_usd, "provider": result.provider})
+        completed.append(
+            {
+                "header": header,
+                "cost_usd": result.cost_usd,
+                "provider": result.provider,
+            }
+        )
         write_json(STATE_FILE, state)
 
     return cost, True, source_hash
+
+
+def _verified_completed_prefix(
+    progress: dict, fingerprints: list[str], log_name: str, log_text: str
+) -> list[dict]:
+    previous = progress.get("topics")
+    completed = progress.get("completed")
+    if (
+        not isinstance(previous, list)
+        or len(previous) != len(fingerprints)
+        or not all(
+            isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item)
+            for item in previous
+        )
+        or not isinstance(completed, list)
+        or len(completed) > len(fingerprints)
+    ):
+        return []
+
+    header_pattern = re.compile(
+        rf"^## \[.+?\] compile \| daily/{re.escape(log_name)} "
+        rf"\(topic (\d+)/(\d+), [0-9a-f]{{32}}\)$"
+    )
+    lines = log_text.splitlines()
+    line_counts = Counter(lines)
+    trusted = []
+    previous_position = -1
+    for index, entry in enumerate(completed):
+        if not isinstance(entry, dict):
+            break
+        header = entry.get("header")
+        if (
+            not isinstance(header, str)
+            or line_counts[header] != 1
+        ):
+            break
+        position = lines.index(header)
+        match = header_pattern.fullmatch(header)
+        if (
+            position <= previous_position
+            or match is None
+            or match.group(1) != str(index + 1)
+            or match.group(2) != str(len(fingerprints))
+            or fingerprints[index] != previous[index]
+        ):
+            break
+        trusted.append(entry)
+        previous_position = position
+    return trusted
 
 
 def _finish_compile(state: dict, log_name: str, source_hash: str) -> None:

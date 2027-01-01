@@ -89,3 +89,60 @@ compile.main()
     assert result.returncode == 0, result.stderr
     assert "Provider: test" in result.stdout
     assert "2026-12-29.md" in (knowledge.parent / "compiled-daily.json").read_text(encoding="utf-8")
+
+
+def test_compile_prompt_preserves_k1011_decision_evolution_and_evidence(tmp_path):
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    source = daily / "2027-01-01.md"
+    source.write_text(
+        "# Daily Log\n\n## Sessions\n\n### Session (03:33) — K10.11\n\n"
+        "The owner said to wait for K10.8c before review and merge. The assistant proposed "
+        "splitting engineering from final acceptance, and the owner had not agreed yet.\n\n"
+        "### Session (later) — K10.11 decision\n\n"
+        "The owner explicitly approved the split. K10.11 can proceed after its own checks, "
+        "while K10.8c stays paused and K10.12 owns final acceptance.\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import compile
+from llm_client import LLMResult
+
+async def provider(*, prompt, **kwargs):
+    assert "the owner had not agreed yet" in prompt
+    assert "The owner explicitly approved the split" in prompt
+    assert "K10.8c stays paused and K10.12 owns final acceptance" in prompt
+    assert "Distinguish reported facts, proposals, explicit decisions, conditional agreement" in prompt
+    assert "An acknowledgment of information is not consent" in prompt
+    assert "Include the reason and conditions only when the source states them" in prompt
+    assert "Do not invent a reason," in prompt and "source, condition, assent, or cancellation" in prompt
+    assert "A measurement at another time cannot establish that a goal was met" in prompt
+    assert "never keep the old and the new version side by side" in prompt
+    header = next(line.strip() for line in prompt.splitlines() if line.lstrip().startswith("## [") and "(topic " in line)
+    (compile.KNOWLEDGE_DIR / "log.md").write_text(header + "\\n", encoding="utf-8")
+    return LLMResult(ok=True, provider="test")
+
+compile.run_compile_with_fallback = provider
+compile.main()
+""",
+        ],
+        env={
+            **os.environ,
+            "CLAUDE_PROJECT_ROOT": str(tmp_path),
+            "CLAUDE_WIKI_ROOT": str(tmp_path),
+            "CLAUDE_WIKI_SEMANTIC": "0",
+            "CLAUDE_WIKI_RERANK": "0",
+            "PYTHONPATH": str(SCRIPTS),
+        },
+        cwd=tmp_path,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Provider: test" in result.stdout

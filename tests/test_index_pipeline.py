@@ -231,7 +231,7 @@ async def model(*, prompt, **kwargs):
             "## Most Related Existing Articles", 1,
         )[0]
     with build_log.open("a", encoding="utf-8") as stream:
-        stream.write((calls[0] if len(calls) == 2 else header) + "\\n")
+        stream.write((header + "-unverified" if len(calls) == 2 else header) + "\\n")
     return LLMResult(ok=True, provider="test")
 
 compile.run_compile_with_fallback = model
@@ -252,6 +252,140 @@ assert not compile.load_state()["compile_progress"]
 """)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "COMPILE_INCOMPLETE" in result.stdout
+
+
+def test_compile_reuses_verified_prefix_after_k1011_tail_edit_and_rejects_incompatible_journal(
+    tmp_path,
+):
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    source = daily / "2027-01-01.md"
+    source.write_text(
+        "K10.11: the owner decided to wait for K10.8c before review and merge.\n"
+        "---TOPIC---\n"
+        "K10.11: the assistant proposed splitting engineering and final acceptance. "
+        "The owner had not agreed to this proposal.\n",
+        encoding="utf-8",
+    )
+    result = run(tmp_path, "-c", """
+import hashlib
+import re
+
+import compile
+from llm_client import LLMResult
+
+name = "2027-01-01.md"
+source = compile.DAILY_DIR / name
+compile.now_iso = lambda: "2027-01-01T03:33:00"
+compile.split_topics = lambda text: text.split("---TOPIC---")
+calls = []
+mode = "first"
+
+async def provider(*, prompt, **kwargs):
+    global mode
+    context = prompt.split("## Daily Log to Compile", 1)[1].split("## Your Task", 1)[0]
+    header = next(line.strip() for line in prompt.splitlines() if line.lstrip().startswith("## [") and "(topic " in line)
+    match = re.search(r"\\(topic (\\d+)/(\\d+),", header)
+    calls.append((match.group(1), context, prompt))
+    number = int(match.group(1))
+    if mode == "first":
+        assert number == 1 and "decided to wait for K10.8c" in context
+        (compile.KNOWLEDGE_DIR / "k10.md").write_text(
+            "---\\ntitle: K10.11 delivery decision\\nsummary: K10.11 wait for K10.8c before review.\\nindex_section: Decisions\\n---\\n# K10.11\\n",
+            encoding="utf-8",
+        )
+        with (compile.KNOWLEDGE_DIR / "log.md").open("a", encoding="utf-8") as stream:
+            stream.write(header + "\\n")
+        mode = "fail_tail"
+        return LLMResult(ok=True, provider="test")
+    if mode == "fail_tail":
+        assert number == 2 and "owner had not agreed" in context
+        return LLMResult(ok=False, provider="test", error_type="SIMULATED_FAILURE")
+    if mode == "approved_tail":
+        assert number == 2
+        assert "K10.11" in context and "owner explicitly approved the split" in context
+        assert "decided to wait for K10.8c before review" not in context
+        assert "K10.12 owns final acceptance" in context
+        assert "wait for K10.8c before review" in prompt
+        with (compile.KNOWLEDGE_DIR / "log.md").open("a", encoding="utf-8") as stream:
+            stream.write(header + "\\n")
+        return LLMResult(ok=True, provider="test")
+    if number == 1:
+        assert "decided to wait for K10.8c" in context
+        with (compile.KNOWLEDGE_DIR / "log.md").open("a", encoding="utf-8") as stream:
+            stream.write(header + "\\n")
+        return LLMResult(ok=True, provider="test")
+    return LLMResult(ok=False, provider="test", error_type="SIMULATED_INCOMPATIBLE_JOURNAL")
+
+compile.run_compile_with_fallback = provider
+try:
+    compile.main()
+except SystemExit as failure:
+    assert failure.code == 2
+else:
+    raise AssertionError("The simulated tail failure did not stop the compile")
+state = compile.load_state()
+progress = state["compile_progress"][name]
+assert len(progress["topics"]) == 2 and len(progress["completed"]) == 1
+trusted_header = progress["completed"][0]["header"]
+
+source.write_text(
+    "K10.11: the owner decided to wait for K10.8c before review and merge.\\n"
+    "---TOPIC---\\n"
+    "K10.11: the assistant proposed splitting engineering and final acceptance. "
+    "Later the owner explicitly approved the split, while K10.8c remains paused and "
+    "K10.12 owns final acceptance.\\n",
+    encoding="utf-8",
+)
+mode = "approved_tail"
+compile.main()
+assert [number for number, _, _ in calls] == ["1", "2", "2"]
+assert calls[-1][1].find("owner explicitly approved the split") >= 0
+state = compile.load_state()
+assert not state["compile_progress"] and name in state["ingested"]
+
+old_topics = [hashlib.sha256(topic.encode("utf-8")).hexdigest() for topic in compile.split_topics(source.read_text())]
+state["compile_progress"][name] = {
+    "topics": old_topics,
+    "completed": [{"header": trusted_header, "cost_usd": 0, "provider": "test"}],
+}
+compile.write_json(compile.STATE_FILE, state)
+source.write_text(source.read_text() + "---TOPIC---\\nA third section changes the topic count.\\n", encoding="utf-8")
+mode = "incompatible"
+try:
+    compile.main()
+except SystemExit as failure:
+    assert failure.code == 2
+else:
+    raise AssertionError("The simulated incompatible journal did not stop the compile")
+assert [number for number, _, _ in calls[-2:]] == ["1", "2"]
+assert "decided to wait for K10.8c" in calls[-2][1]
+assert "Later the owner explicitly approved the split" in calls[-1][1]
+
+current_topics = compile.split_topics(source.read_text())
+current_hashes = [hashlib.sha256(topic.encode("utf-8")).hexdigest() for topic in current_topics]
+first_header = "## [2027-01-01T03:34:00] compile | daily/" + name + " (topic 1/3, " + "a" * 32 + ")"
+second_header = "## [2027-01-01T03:35:00] compile | daily/" + name + " (topic 2/3, " + "b" * 32 + ")"
+with (compile.KNOWLEDGE_DIR / "log.md").open("a", encoding="utf-8") as stream:
+    stream.write(second_header + "\\n" + first_header + "\\n")
+state = compile.load_state()
+state["compile_progress"][name] = {
+    "topics": current_hashes,
+    "completed": [
+        {"header": first_header, "cost_usd": 0, "provider": "test"},
+        {"header": second_header, "cost_usd": 0, "provider": "test"},
+    ],
+}
+compile.write_json(compile.STATE_FILE, state)
+try:
+    compile.main()
+except SystemExit as failure:
+    assert failure.code == 2
+else:
+    raise AssertionError("The out-of-order confirmation journal was accepted")
+assert [number for number, _, _ in calls[-1:]] == ["2"]
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_query_calls_readonly_provider_once_and_preserves_wiki(tmp_path):

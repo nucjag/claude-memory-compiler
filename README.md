@@ -197,6 +197,14 @@ done
   calls and cost. A cohesive day can be processed in one pass. A retry with
   unchanged input resumes after the last locally confirmed pass. Inspect the
   last edits if a provider stopped before its pass could be checkpointed.
+  If a later fragment changes during an interrupted day, a compatible plan
+  can reuse the unchanged leading passes confirmed by the log. Processing
+  resumes from the first changed or unconfirmed pass. A different pass
+  count invalidates the earlier plan.
+- The compilation prompt asks for the current decision, who agreed, the
+  constraints and the reason for revising an earlier decision. It distinguishes
+  proposals from approvals and plans from observed results. Cite the session
+  heading or document when available and keep the daily source in metadata.
 - Up to eight pages per compilation pass share 60,000 characters including
   formatting. Full short pages and marked excerpts share this budget. Open the
   original before editing or linking a page. The schema, catalog, paths and

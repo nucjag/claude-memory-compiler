@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Preserve decision history and evidence in the compilation instructions.
+  Reuse confirmed leading passes when a later fragment changes during a retry.
+
 - Check retained knowledge against versioned evidence with `benchmark.py --quality`.
   Historical retrieval reports include per-day passes and article matches.
 
