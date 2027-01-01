@@ -534,6 +534,28 @@ def load_quality(path: Path) -> dict:
                     or not isinstance(rule.get("present"), bool)
                 ):
                     raise ValueError(f"Invalid publication check in quality case {case['id']}")
+                section = rule.get("within_section")
+                if section is not None and (
+                    not isinstance(section, dict)
+                    or set(section) != {"heading"}
+                    or not isinstance(section.get("heading"), str)
+                    or not re.fullmatch(r"## nx\d{2}", section["heading"])
+                ):
+                    raise ValueError(f"Invalid section scope in quality case {case['id']}")
+                row = rule.get("within_row")
+                if row is not None and (
+                    not isinstance(row, dict)
+                    or set(row) != {"link"}
+                    or not isinstance(row.get("link"), str)
+                    or not re.fullmatch(r"\[[^]\r\n]+\]\([^\s)\r\n]+\)", row["link"])
+                ):
+                    raise ValueError(f"Invalid row scope in quality case {case['id']}")
+                scope_count = sum(
+                    rule.get(key) is not None
+                    for key in ("within_evidence", "within_section", "within_row")
+                )
+                if scope_count > 1:
+                    raise ValueError(f"Publication scopes are mutually exclusive in {case['id']}")
                 scope_id = rule.get("within_evidence")
                 if scope_id is not None:
                     scope_item = next(
@@ -547,6 +569,49 @@ def load_quality(path: Path) -> dict:
                     ):
                         raise ValueError(f"Invalid publication scope in quality case {case['id']}")
     return data
+
+
+def _publication_section(text: str, heading: str, case_id: str) -> str:
+    """Return one complete Markdown section or fail closed on a bad boundary."""
+    lines = text.splitlines(keepends=True)
+    headings: list[tuple[int, int]] = []
+    fence = ""
+    for index, line in enumerate(lines):
+        stripped = line.rstrip("\r\n")
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", stripped)
+        if marker:
+            delimiter, suffix = marker.groups()
+            if not fence:
+                fence = delimiter
+            elif delimiter[0] == fence[0] and len(delimiter) >= len(fence) and not suffix.strip():
+                fence = ""
+            continue
+        if fence:
+            continue
+        match = re.match(r"^ {0,3}(#{1,6})[ \t]+", stripped)
+        if match:
+            headings.append((index, len(match[1])))
+
+    starts = [index for index, _ in headings if lines[index].rstrip("\r\n") == heading]
+    if len(starts) != 1:
+        raise ValueError(
+            f"Publication section boundary missing or ambiguous: {case_id}/{heading}"
+        )
+    start = starts[0]
+    level = len(heading.split(" ", 1)[0])
+    end = next(
+        (index for index, other_level in headings if index > start and other_level <= level),
+        len(lines),
+    )
+    return "".join(lines[start:end])
+
+
+def _publication_row(text: str, link: str, case_id: str) -> str:
+    lines = [line.rstrip("\r\n") for line in text.splitlines(keepends=True)]
+    rows = [line for line in lines if link in line and re.match(r"^\s*\|.*\|\s*$", line)]
+    if text.count(link) != 1 or len(rows) != 1:
+        raise ValueError(f"Publication row boundary missing or ambiguous: {case_id}/{link}")
+    return rows[0]
 
 
 def _quality_result(data: dict, repo: Path, case_id: str | None = None) -> dict:
@@ -598,11 +663,22 @@ def _quality_result(data: dict, repo: Path, case_id: str | None = None) -> dict:
             rules = []
             for rule in check["publication_checks"]:
                 scope_id = rule.get("within_evidence")
-                scope = (
-                    next(item for item in case["evidence"] if item["id"] == scope_id)["text"]
-                    if scope_id is not None
-                    else payloads[rule["file"]]
-                )
+                section = rule.get("within_section")
+                row = rule.get("within_row")
+                if section is not None:
+                    scope = _publication_section(
+                        payloads[rule["file"]],
+                        section["heading"],
+                        case["id"],
+                    )
+                elif row is not None:
+                    scope = _publication_row(payloads[rule["file"]], row["link"], case["id"])
+                elif scope_id is not None:
+                    scope = next(
+                        item for item in case["evidence"] if item["id"] == scope_id
+                    )["text"]
+                else:
+                    scope = payloads[rule["file"]]
                 actual = rule["text"] in scope
                 expectation_met = actual is rule["present"]
                 rules.append(
@@ -612,6 +688,13 @@ def _quality_result(data: dict, repo: Path, case_id: str | None = None) -> dict:
                         "actual_present": actual,
                         "expectation_met": expectation_met,
                         "file": rule["file"],
+                        "match_method": "literal_substring",
+                        **(
+                            {"within_section": section}
+                            if section is not None
+                            else {}
+                        ),
+                        **({"within_row": row} if row is not None else {}),
                     }
                 )
                 counts["expectation_checks"] += 1

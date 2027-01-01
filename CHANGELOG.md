@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Check contradictory phrases across the selected dialogue and identify
+  historical table rows by their source link.
+
 - Compare candidate topic grouping against the current split with
   `benchmark.py --history REPO --compare-topics`. Report coverage changes
   per day and the maximum size of the variable prompt content.

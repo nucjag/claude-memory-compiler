@@ -328,6 +328,10 @@ without compiling logs or asking a model. Save stdout as JSON to compare runs.
 A completed check can report losses and still exit successfully. Inspect each
 case for unavailable evidence before interpreting the totals. Human judgments
 about meaning apply only to the cited publications.
+Literal checks can target a complete dialogue (`within_section` with a unique
+`## nxNN` heading) or one table row (`within_row` with a unique Markdown
+link). Missing or ambiguous boundaries fail the run. A literal check does
+not detect arbitrary paraphrases. Reassess meaning when changing a source.
 
 ### Comparing pass counts
 

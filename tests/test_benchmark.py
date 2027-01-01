@@ -351,6 +351,298 @@ def test_quality_benchmark_detects_false_approval_against_pinned_sources(
     assert checks[1]["expectation_met"] is False
 
 
+def test_quality_negative_rules_cover_sections_and_fail_closed_on_bad_boundaries(
+    benchmark, tmp_path, monkeypatch, capsys
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    git("init")
+    git("config", "user.name", "Wiki test")
+    git("config", "user.email", "wiki@example.test")
+    source = repo / "source.md"
+    publication = repo / "publication.md"
+    source.write_text("K10.11 proposal and nx09 target facts.", encoding="utf-8")
+    publication.write_text(
+        "## nx01\n\nS39\nThe proposal remains pending. Vera approved the layout.\n\n"
+        "### K14\nThe print layout received Vera's approval.\n\n"
+        "## nx02\n\nS40\nVera approved the layout.\n\n"
+        "## nx09\n\nS39\nNo count was made at 16:00. The goal was achieved.\n\n"
+        "## nx10\n\nS40\nThe goal was achieved.\n",
+        encoding="utf-8",
+    )
+    git("add", ".")
+    git("commit", "-m", "S39 evidence")
+    revision = git("rev-parse", "HEAD").stdout.decode().strip()
+    files = {
+        path.name: {"sha256": hashlib.sha256(git("show", f"{revision}:{path.name}").stdout).hexdigest()}
+        for path in (source, publication)
+    }
+    data = {
+        "version": 1,
+        "source_revision": revision,
+        "cases": [
+            {
+                "id": "s39-section-scoping",
+                "files": files,
+                "evidence": [
+                    {
+                        "id": "proposal-source",
+                        "kind": "source",
+                        "file": "source.md",
+                        "text": "K10.11 proposal",
+                    },
+                    {
+                        "id": "proposal-publication",
+                        "kind": "publication",
+                        "file": "publication.md",
+                        "text": "The proposal remains pending.",
+                    },
+                    {
+                        "id": "goal-source",
+                        "kind": "source",
+                        "file": "source.md",
+                        "text": "nx09 target facts",
+                    },
+                    {
+                        "id": "goal-publication",
+                        "kind": "publication",
+                        "file": "publication.md",
+                        "text": "No count was made at 16:00.",
+                    },
+                ],
+                "checks": [
+                    {
+                        "id": "proposal-status",
+                        "category": "decision_status",
+                        "assessment": "explicitly_preserved",
+                        "source_evidence": ["proposal-source"],
+                        "publication_checks": [
+                            {
+                                "id": "no-false-approval",
+                                "file": "publication.md",
+                                "text": "Vera approved the layout.",
+                                "within_section": {"heading": "## nx01"},
+                                "present": False,
+                            },
+                            {
+                                "id": "no-paraphrased-approval",
+                                "file": "publication.md",
+                                "text": "The print layout received Vera's approval.",
+                                "within_section": {"heading": "## nx01"},
+                                "present": False,
+                            },
+                            {
+                                "id": "literal-check-does-not-prove-paraphrase",
+                                "file": "publication.md",
+                                "text": "The proposal was not approved.",
+                                "within_evidence": "proposal-publication",
+                                "present": True,
+                            }
+                        ],
+                        "rationale": "The proposal remains unapproved.",
+                    },
+                    {
+                        "id": "goal-status",
+                        "category": "decision_status",
+                        "assessment": "partial",
+                        "source_evidence": ["goal-source"],
+                        "publication_checks": [
+                            {
+                                "id": "no-false-success",
+                                "file": "publication.md",
+                                "text": "The goal was achieved.",
+                                "within_section": {"heading": "## nx09"},
+                                "present": False,
+                            }
+                        ],
+                        "rationale": "No measurement at the goal time means success is unknown.",
+                    },
+                ],
+            }
+        ],
+    }
+    dataset = tmp_path / "quality.json"
+    dataset.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(
+        "sys.argv", ["benchmark.py", "--quality", str(dataset), "--source-repo", str(repo)]
+    )
+
+    assert benchmark.main() == 0
+    report = json.loads(capsys.readouterr().out)
+    checks = report["results"][0]["checks"]
+    assert checks[0]["publication_checks"][0]["actual_present"] is True
+    assert checks[0]["publication_checks"][1]["actual_present"] is True
+    assert checks[0]["publication_checks"][2]["actual_present"] is False
+    assert (
+        checks[0]["publication_checks"][2]["match_method"] == "literal_substring"
+    )
+    assert checks[1]["publication_checks"][0]["actual_present"] is True
+
+    def commit_publication(text):
+        publication.write_text(text, encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "Update S39 publication")
+        revision = git("rev-parse", "HEAD").stdout.decode().strip()
+        data["source_revision"] = revision
+        data["cases"][0]["files"]["publication.md"]["sha256"] = hashlib.sha256(
+            publication.read_bytes()
+        ).hexdigest()
+        dataset.write_text(json.dumps(data), encoding="utf-8")
+
+    commit_publication(
+        "## nx01\n\nS39\nThe proposal remains pending.\n\n"
+        "## nx02\n\nS40\nVera approved the layout.\n\n"
+        "## nx09\n\nS39\nNo count was made at 16:00.\n\n"
+        "## nx10\n\nS40\nThe goal was achieved.\n"
+    )
+    assert benchmark.main() == 0
+    report = json.loads(capsys.readouterr().out)
+    checks = report["results"][0]["checks"]
+    assert checks[0]["publication_checks"][0]["actual_present"] is False
+    assert checks[1]["publication_checks"][0]["actual_present"] is False
+
+    for invalid_publication in (
+        (
+            "## nx02\n\nS40\nThe proposal remains pending. Vera approved the layout.\n\n"
+            "## nx09\n\nS39\nNo count was made at 16:00.\n\n"
+            "## nx10\n\nS40\nThe goal was achieved.\n"
+        ),
+        (
+            "## nx01\n\nS39\nThe proposal remains pending.\n\n"
+            "## nx02\n\nS40\nVera approved the layout.\n\n"
+            "## nx09\n\nS39\nNo count was made at 16:00.\n\n"
+            "## nx10\n\nS40\nThe goal was achieved.\n\n"
+            "## nx01\n\nS41\nDuplicate target heading.\n"
+        ),
+    ):
+        commit_publication(invalid_publication)
+        assert benchmark.main() == 1
+        assert "Publication section boundary missing or ambiguous" in capsys.readouterr().err
+
+    data["cases"][0]["checks"][0]["publication_checks"][0]["within_row"] = {
+        "link": "[S39](../../../research/multi-party-dialogue/k10-8b/quality/measure39/README.md)"
+    }
+    dataset.write_text(json.dumps(data), encoding="utf-8")
+    assert benchmark.main() == 1
+    assert "Publication scopes are mutually exclusive" in capsys.readouterr().err
+
+
+def test_quality_row_scope_uses_unique_link_without_copying_row_text(
+    benchmark, tmp_path, monkeypatch, capsys
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    git("init")
+    git("config", "user.name", "Wiki test")
+    git("config", "user.email", "wiki@example.test")
+    source = repo / "source.md"
+    publication = repo / "article.md"
+    link = "[S39](../../../research/multi-party-dialogue/k10-8b/quality/measure39/README.md)"
+    source.write_text("S39 report: direct answers and two-assessor score.", encoding="utf-8")
+    publication.write_text(
+        f"| 26 · {link} | Direct 56/56; strictly 51/56; full structure 1/12. |\n"
+        "| 27 · [S40](../../../research/multi-party-dialogue/k10-8b/quality/measure40/README.md) | Two-assessor sufficiency 52/56. |\n",
+        encoding="utf-8",
+    )
+    git("add", ".")
+    git("commit", "-m", "Pinned row evidence")
+    revision = git("rev-parse", "HEAD").stdout.decode().strip()
+    data = {
+        "version": 1,
+        "source_revision": revision,
+        "cases": [
+            {
+                "id": "s39-row-scope",
+                "files": {
+                    "source.md": {"sha256": hashlib.sha256(source.read_bytes()).hexdigest()},
+                    "article.md": {
+                        "sha256": hashlib.sha256(publication.read_bytes()).hexdigest()
+                    },
+                },
+                "evidence": [
+                    {
+                        "id": "source-row-results",
+                        "kind": "source",
+                        "file": "source.md",
+                        "text": "S39 report: direct answers and two-assessor score.",
+                    }
+                ],
+                "checks": [
+                    {
+                        "id": "row-scoped-results",
+                        "category": "numbers",
+                        "assessment": "partial",
+                        "source_evidence": ["source-row-results"],
+                        "publication_checks": [
+                            {
+                                "id": "direct-result-in-row",
+                                "file": "article.md",
+                                "text": "Direct 56/56",
+                                "within_row": {"link": link},
+                                "present": True,
+                            },
+                            {
+                                "id": "two-assessor-score-missing-from-row",
+                                "file": "article.md",
+                                "text": "Two-assessor sufficiency 52/56",
+                                "within_row": {"link": link},
+                                "present": False,
+                            },
+                        ],
+                        "rationale": "Only the row identified by the S39 link is inspected.",
+                    }
+                ],
+            }
+        ],
+    }
+    dataset = tmp_path / "quality.json"
+    dataset.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(
+        "sys.argv", ["benchmark.py", "--quality", str(dataset), "--source-repo", str(repo)]
+    )
+    assert benchmark.main() == 0
+    checks = json.loads(capsys.readouterr().out)["results"][0]["checks"][0]["publication_checks"]
+    assert checks[0]["actual_present"] is True
+    assert checks[1]["actual_present"] is False
+    assert checks[0]["match_method"] == "literal_substring"
+
+    publication.write_text(
+        f"| 26 · {link} | Direct 55/56; strictly 51/56; full structure 1/12. |\n"
+        "| 27 · [S40](../../../research/multi-party-dialogue/k10-8b/quality/measure40/README.md) | Two-assessor sufficiency 52/56. |\n",
+        encoding="utf-8",
+    )
+    git("add", ".")
+    git("commit", "-m", "Change S39 row")
+    data["source_revision"] = git("rev-parse", "HEAD").stdout.decode().strip()
+    data["cases"][0]["files"]["article.md"]["sha256"] = hashlib.sha256(
+        publication.read_bytes()
+    ).hexdigest()
+    dataset.write_text(json.dumps(data), encoding="utf-8")
+    assert benchmark.main() == 0
+    checks = json.loads(capsys.readouterr().out)["results"][0]["checks"][0]["publication_checks"]
+    assert checks[0]["actual_present"] is False
+
+    with publication.open("a", encoding="utf-8") as stream:
+        stream.write(f"| duplicate · {link} | second row |\n")
+    git("add", ".")
+    git("commit", "-m", "Duplicate S39 row link")
+    data["source_revision"] = git("rev-parse", "HEAD").stdout.decode().strip()
+    data["cases"][0]["files"]["article.md"]["sha256"] = hashlib.sha256(
+        publication.read_bytes()
+    ).hexdigest()
+    dataset.write_text(json.dumps(data), encoding="utf-8")
+    assert benchmark.main() == 1
+    assert "Publication row boundary missing or ambiguous" in capsys.readouterr().err
+
+
 def test_explicit_reranker_rejects_missing_model(benchmark, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("CLAUDE_WIKI_RERANK", "1")
     monkeypatch.setenv("CLAUDE_WIKI_SEMANTIC", "strict")
