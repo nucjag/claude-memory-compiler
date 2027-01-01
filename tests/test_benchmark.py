@@ -125,6 +125,108 @@ def test_historical_cases_only_use_existing_articles(benchmark, tmp_path, monkey
     assert not git("status", "--porcelain").stdout
 
 
+def test_historical_topic_comparison_reports_article_changes_and_reuses_queries(
+    benchmark, tmp_path, monkeypatch, capsys
+):
+    import retrieval
+    import topics
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    git("init")
+    git("config", "user.name", "Wiki test")
+    git("config", "user.email", "wiki@example.test")
+    knowledge = repo / ".wiki" / "knowledge"
+    daily = repo / ".wiki" / "daily"
+    knowledge.mkdir(parents=True)
+    daily.mkdir()
+    old = knowledge / "old.md"
+    old.write_text("Original version.\n", encoding="utf-8")
+    new = knowledge / "new.md"
+    new.write_text("Second original version.\n", encoding="utf-8")
+    manifest = knowledge / "compiled-daily.json"
+    manifest.write_text('{"files":{}}', encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "Before compilation")
+    parent = git("rev-parse", "HEAD").stdout.decode().strip()
+
+    day = "2026-01-01.md"
+    text = "There is substantive discussion of many relevant wiki topics in this daily log.\n"
+    (daily / day).write_text(text, encoding="utf-8")
+    reference = f"[[daily/{day}]]\n"
+    old.write_text(reference, encoding="utf-8")
+    new.write_text(reference, encoding="utf-8")
+    manifest.write_text(
+        json.dumps({"files": {day: hashlib.sha256(text.encode()).hexdigest()[:16]}}),
+        encoding="utf-8",
+    )
+    git("add", ".")
+    git("commit", "-m", "Compile")
+    cases, _ = benchmark.history_cases(repo, "HEAD", 15)
+    assert cases == [
+        benchmark.Case(text, frozenset({Path("new.md"), Path("old.md")}), parent, day)
+    ]
+
+    calls = {}
+
+    def select(query, n, *, root, max_chars):
+        assert n == 8
+        assert max_chars == 60_000
+        calls[query] = calls.get(query, 0) + 1
+        assert (root / "old.md").read_text() == "Original version.\n"
+        assert (root / "new.md").read_text() == "Second original version.\n"
+        if query == "topic 1":
+            return [root / "old.md"], "original selected passage"
+        if query == "merged topic":
+            return [root / "new.md"], "proposed selected passage"
+        return [], ""
+
+    monkeypatch.setattr(retrieval, "select", select)
+    monkeypatch.setattr(topics, "split_topics", lambda _: ["topic 1", "topic 2"])
+    monkeypatch.setattr(
+        topics, "propose_topic_merges", lambda *_args, **_kwargs: ["merged topic"]
+    )
+    monkeypatch.setenv("CLAUDE_WIKI_SEMANTIC", "0")
+    monkeypatch.setattr(
+        "sys.argv",
+        ["benchmark.py", "--history", str(repo), "--revision", "HEAD", "--compare-topics"],
+    )
+    assert benchmark.main() == 0
+    metrics = json.loads(capsys.readouterr().out)
+    assert metrics["matched_articles"] == metrics["recall@8"] == 0
+    assert metrics["union_matched_articles"] == 1
+    assert metrics["union_recall@8"] == 0.5
+    assert metrics["union_hit_days"] == 1
+    assert metrics["topic_queries"] == 2
+    assert metrics["daily"] == [
+        {
+            "day": day,
+            "passes": 2,
+            "matched_articles": 0,
+            "topic_matched_articles": 1,
+            "expected_articles": 2,
+        }
+    ]
+    comparison = metrics["topic_comparison"]["daily"][0]
+    assert comparison["original_hit_articles"] == ["old.md"]
+    assert comparison["proposed_hit_articles"] == ["new.md"]
+    assert comparison["lost_articles"] == ["old.md"]
+    assert comparison["added_articles"] == ["new.md"]
+    assert comparison["support_articles_available"] == ["new.md", "old.md"]
+    assert comparison["context_size_chars"]["article_block_max"]["budget"] == 60_000
+    assert comparison["context_size_chars"]["article_block_max"]["within_budget"] is True
+    assert comparison["context_size_chars"]["mutable_context_max"]["definition"].startswith(
+        "topic text plus"
+    )
+    assert calls == {text: 1, "topic 1": 1, "topic 2": 1, "merged topic": 1}
+    assert old.read_text() == reference
+    assert not git("status", "--porcelain").stdout
+
+
 def test_quality_benchmark_detects_false_approval_against_pinned_sources(
     benchmark, tmp_path, monkeypatch, capsys
 ):

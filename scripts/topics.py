@@ -126,3 +126,67 @@ def split_topics(log_text: str) -> list[str]:
         parts.append("".join(text for _, text in units[start:end]))
         start = end
     return parts
+
+
+def _topic_story_evidence(
+    text: str,
+) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+    """Return explicit topic IDs and the subset stated as decisions."""
+    active = False
+    primary: set[tuple[str, str]] = set()
+    decisions: set[tuple[str, str]] = set()
+    for line in text.splitlines():
+        heading = _HEADING.match(line)
+        if heading and len(heading[1]) in {2, 3}:
+            primary.update(_STORY.findall(heading[2].casefold()))
+            label = heading[2].casefold().strip(" *:")
+            active = label == "decisions made"
+            continue
+        context = _CONTEXT.match(line)
+        if context:
+            primary.update(_STORY.findall(context[1].casefold()))
+        field = re.match(
+            r"^ {0,3}\*{0,2}decisions made:\*{0,2}(?:\s|$)", line, re.IGNORECASE
+        )
+        if field:
+            active = True
+            decisions.update(_STORY.findall(line[field.end():].casefold()))
+        elif re.match(
+            r"^ {0,3}\*{0,2}(?:context|key exchanges|lessons learned|action items):",
+            line,
+            re.IGNORECASE,
+        ):
+            active = False
+        elif active:
+            decisions.update(_STORY.findall(line.casefold()))
+    primary.update(decisions)
+    return primary, decisions
+
+
+def propose_topic_merges(log_text: str, *, max_topic_chars: int) -> list[str]:
+    """Propose only bounded adjacent merges with a shared explicit decision ID."""
+    if max_topic_chars <= 0:
+        raise ValueError("max_topic_chars must be positive")
+    parts = split_topics(log_text)
+    if len(parts) < 2:
+        return parts
+
+    merged: list[str] = []
+    topic_ids: list[set[tuple[str, str]]] = []
+    decision_ids: list[set[tuple[str, str]]] = []
+    for part in parts:
+        ids, decisions = _topic_story_evidence(part)
+        if (
+            merged
+            and len(ids) == 1
+            and ids == topic_ids[-1]
+            and bool(decisions | decision_ids[-1])
+            and len(merged[-1]) + len(part) <= max_topic_chars
+        ):
+            merged[-1] += part
+            decision_ids[-1].update(decisions)
+        else:
+            merged.append(part)
+            topic_ids.append(ids)
+            decision_ids.append(decisions)
+    return merged

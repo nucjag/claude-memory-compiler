@@ -3,9 +3,11 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from topics import MAX_PASSES, split_topics
+from topics import MAX_PASSES, propose_topic_merges, split_topics
 
 
 def test_one_story_keeps_short_sessions_and_flush_acknowledgments_together():
@@ -38,3 +40,49 @@ def test_unrelated_sections_have_bounded_passes_without_loss():
     assert len(parts) == MAX_PASSES
     assert "".join(parts) == diary
     assert parts == split_topics(diary)
+
+
+def test_propose_merges_adjacent_explicit_decisions_and_preserves_bytes():
+    first = (
+        "## Session (00:10)\n\n**Context:** K10.11 — resume compilation after failure.\n\n"
+        "Reopen the confirmed cursor before continuing.\n\n"
+    )
+    second = (
+        "## Session (00:20)\n\n### Decisions Made\n"
+        "- K10.11: retry every unverified topic after a failed publication.\n"
+    )
+    diary = first + second
+
+    assert len(split_topics(diary)) == 2
+    merged = propose_topic_merges(diary, max_topic_chars=len(diary))
+    assert merged == [diary]
+    assert "".join(merged) == diary
+    assert len(propose_topic_merges(diary, max_topic_chars=len(diary) - 1)) == 2
+
+
+def test_propose_does_not_merge_mentions_or_exceed_topic_budget():
+    first = "## Garden\n\n### Key Exchanges\n- K10.11 needs airflow around orchids.\n\n"
+    second = "## Ledger\n\n### Key Exchanges\n- K10.11 requires quarterly invoices.\n"
+    diary = first + second
+
+    assert len(propose_topic_merges(diary, max_topic_chars=len(diary))) == 2
+    with pytest.raises(ValueError, match="max_topic_chars must be positive"):
+        propose_topic_merges(diary, max_topic_chars=0)
+
+
+def test_propose_requires_one_unambiguous_primary_story_across_boundary():
+    first = (
+        "## Garden\n\n**Context:** K10.11 — orchid airflow.\n\n"
+        "### Decisions Made\n- K10.12 is a dependency, not the topic.\n\n"
+    )
+    second = (
+        "## Ledger\n\nInvoice indexing follows a separate workflow.\n\n"
+        "### Decisions Made\n- K10.11: keep the index local.\n\n"
+    )
+    third = (
+        "## Botany\n\nGreenhouse humidity needs weekly readings.\n\n"
+        "### Decisions Made\n- K10.12: log humidity weekly.\n"
+    )
+    diary = first + second + third
+
+    assert propose_topic_merges(diary, max_topic_chars=len(diary)) == [first, second, third]

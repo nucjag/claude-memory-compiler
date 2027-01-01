@@ -284,21 +284,38 @@ def _history_root(directory: Path):
         yield root
 
 
-def _result(cases: list[Case], history: Path | None = None) -> dict:
+def _result(
+    cases: list[Case], history: Path | None = None, *, compare_topics: bool = False
+) -> dict:
     import retrieval
-    from topics import split_topics
+    from topics import propose_topic_merges, split_topics
 
     if not cases:
         raise ValueError("No eligible benchmark cases")
     totals = Counter()
+    query_cache: dict[tuple[str | None, str], tuple[list[Path], str]] = {}
 
-    def ranked(query: str) -> list[Path]:
-        return [path.relative_to(config.KNOWLEDGE_DIR) for path in retrieval.search(query, n=8)]
+    def ranked(query: str, snapshot: str | None = None) -> list[Path]:
+        key = (snapshot, query)
+        if compare_topics:
+            if key not in query_cache:
+                paths, block = retrieval.select(
+                    query, n=8, root=config.KNOWLEDGE_DIR, max_chars=60_000
+                )
+                query_cache[key] = (
+                    [path.relative_to(config.KNOWLEDGE_DIR) for path in paths], block
+                )
+            return query_cache[key][0]
+        result = [path.relative_to(config.KNOWLEDGE_DIR) for path in retrieval.search(query, n=8)]
+        if history is not None:
+            query_cache[key] = (result, "")
+        return result
 
     daily = []
+    topic_comparisons = []
 
     def score(case: Case) -> None:
-        results = ranked(case.query)
+        results = ranked(case.query, case.snapshot if history is not None else None)
         positions = [index for index, result in enumerate(results, 1) if result in case.expected]
         for cutoff in _CUTOFFS:
             totals[f"hit@{cutoff}"] += bool(positions and positions[0] <= cutoff)
@@ -310,8 +327,13 @@ def _result(cases: list[Case], history: Path | None = None) -> dict:
         if history is not None:
             found = set()
             topics = split_topics(case.query)
+            original_topic_results = []
             for topic in topics:
-                found.update(results if topic == case.query else ranked(topic))
+                topic_result = (
+                    results if topic == case.query else ranked(topic, case.snapshot)
+                )
+                original_topic_results.append(topic_result)
+                found.update(topic_result)
                 totals["topic_queries"] += 1
             matched = len(found & case.expected)
             totals["union_matched_articles"] += matched
@@ -326,6 +348,76 @@ def _result(cases: list[Case], history: Path | None = None) -> dict:
                     "expected_articles": len(case.expected),
                 }
             )
+            if compare_topics:
+                proposed = propose_topic_merges(case.query, max_topic_chars=20_000)
+                proposed_topic_results = [
+                    results if topic == case.query else ranked(topic, case.snapshot)
+                    for topic in proposed
+                ]
+                proposed_found = set().union(*proposed_topic_results)
+                original_hits = found & case.expected
+                proposed_hits = proposed_found & case.expected
+                available = {
+                    path
+                    for path in case.expected
+                    if (config.KNOWLEDGE_DIR / path).is_file()
+                }
+                snapshot_key = case.snapshot
+
+                def context_size(topic_queries: list[str]) -> tuple[int, int]:
+                    blocks = [query_cache[(snapshot_key, topic)][1] for topic in topic_queries]
+                    return (
+                        max((len(block) for block in blocks), default=0),
+                        max(
+                            (len(topic) + len(block) for topic, block in zip(topic_queries, blocks)),
+                            default=0,
+                        ),
+                    )
+
+                original_block_chars, original_mutable_chars = context_size(topics)
+                proposed_block_chars, proposed_mutable_chars = context_size(proposed)
+                topic_comparisons.append(
+                    {
+                        "day": case.day,
+                        "original_passes": len(topics),
+                        "proposed_passes": len(proposed),
+                        "expected_articles": len(case.expected),
+                        "original_hit_articles": sorted(path.as_posix() for path in original_hits),
+                        "proposed_hit_articles": sorted(path.as_posix() for path in proposed_hits),
+                        "lost_articles": sorted(
+                            path.as_posix() for path in original_hits - proposed_hits
+                        ),
+                        "added_articles": sorted(
+                            path.as_posix() for path in proposed_hits - original_hits
+                        ),
+                        "support_articles_available": sorted(path.as_posix() for path in available),
+                        "support_articles_missing": sorted(
+                            path.as_posix() for path in case.expected - available
+                        ),
+                        "topic_chars": {
+                            "original": sum(map(len, topics)),
+                            "proposed": sum(map(len, proposed)),
+                            "limit_per_topic": 20_000,
+                            "proposed_within_limit": all(len(topic) <= 20_000 for topic in proposed),
+                        },
+                        "context_size_chars": {
+                            "article_block_max": {
+                                "original": original_block_chars,
+                                "proposed": proposed_block_chars,
+                                "budget": 60_000,
+                                "within_budget": max(
+                                    original_block_chars, proposed_block_chars
+                                )
+                                <= 60_000,
+                            },
+                            "mutable_context_max": {
+                                "original": original_mutable_chars,
+                                "proposed": proposed_mutable_chars,
+                                "definition": "topic text plus the rendered article block; fixed instructions and index are excluded",
+                            },
+                        },
+                    }
+                )
 
     if history is None:
         for case in cases:
@@ -356,6 +448,16 @@ def _result(cases: list[Case], history: Path | None = None) -> dict:
         **result,
         **{metric: round(totals[metric] / count, 6) for metric in metrics},
         **({"daily": daily} if history is not None else {}),
+        **(
+            {
+                "topic_comparison": {
+                    "scope": "local historical snapshots; repeated identical queries reused per snapshot",
+                    "daily": topic_comparisons,
+                }
+            }
+            if compare_topics
+            else {}
+        ),
     }
 
 
@@ -425,10 +527,10 @@ def load_quality(path: Path) -> dict:
                 if (
                     not isinstance(rule, dict)
                     or not isinstance(rule.get("id"), str)
-                or not isinstance(rule.get("file"), str)
-                or rule["file"] not in files
-                or not isinstance(rule.get("text"), str)
-                or not rule["text"]
+                    or not isinstance(rule.get("file"), str)
+                    or rule["file"] not in files
+                    or not isinstance(rule.get("text"), str)
+                    or not rule["text"]
                     or not isinstance(rule.get("present"), bool)
                 ):
                     raise ValueError(f"Invalid publication check in quality case {case['id']}")
@@ -571,6 +673,9 @@ def main() -> int:
     mode.add_argument("--quality", type=Path, help="Pinned source/publication evidence dataset")
     parser.add_argument("--revision", default="HEAD", help="Starting revision for history mode")
     parser.add_argument("--limit", type=int, default=15, help="Maximum historical cases")
+    parser.add_argument(
+        "--compare-topics", action="store_true", help="Compare current and proposed topic merges"
+    )
     parser.add_argument("--source-repo", type=Path, help="Git repository for pinned quality evidence")
     parser.add_argument("--case", help="Run one quality case")
     args = parser.parse_args()
@@ -580,6 +685,8 @@ def main() -> int:
         parser.error("--case requires --quality")
     if args.limit <= 0:
         parser.error("--limit must be positive")
+    if args.compare_topics and args.history is None:
+        parser.error("--compare-topics requires --history")
 
     try:
         start = perf_counter()
@@ -620,7 +727,7 @@ def main() -> int:
                     cases, rejected = history_cases(args.history, args.revision, args.limit)
                     report = {
                         "mode": "history",
-                        **_result(cases, args.history),
+                        **_result(cases, args.history, compare_topics=args.compare_topics),
                         "rejected": dict(rejected),
                     }
             report["reranker"] = {

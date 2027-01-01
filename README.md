@@ -329,6 +329,21 @@ A completed check can report losses and still exit successfully. Inspect each
 case for unavailable evidence before interpreting the totals. Human judgments
 about meaning apply only to the cited publications.
 
+### Comparing pass counts
+
+Add `--compare-topics` to the historical command to evaluate a candidate
+grouping on the same snapshots. The candidate considers adjacent fragments
+with a single shared Story identifier and at least one decision reference,
+up to 20,000 characters per group. This is an offline diagnostic. It does
+not alter the production split. A shared identifier alone cannot establish
+that two discussions have the same purpose.
+
+Check the individual days for lost and added target paths. A path available
+in the snapshot does not guarantee that its relevant passage reached the
+prompt. The context measurement includes the topic and the rendered article
+block. Fixed instructions, schema and catalog are excluded. The 60,000
+character limit applies only to the article block.
+
 ## Technical Reference
 
 See **[AGENTS.md](AGENTS.md)** for the complete technical reference: article formats, hook architecture, script internals, cross-platform details, costs, and customization options. AGENTS.md is designed to give an AI agent everything it needs to understand, modify, or rebuild the system.

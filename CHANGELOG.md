@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Compare candidate topic grouping against the current split with
+  `benchmark.py --history REPO --compare-topics`. Report coverage changes
+  per day and the maximum size of the variable prompt content.
+
 - Preserve decision history and evidence in the compilation instructions.
   Reuse confirmed leading passes when a later fragment changes during a retry.
 
