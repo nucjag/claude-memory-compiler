@@ -231,7 +231,7 @@ async def model(*, prompt, **kwargs):
             "## Most Related Existing Articles", 1,
         )[0]
     with build_log.open("a", encoding="utf-8") as stream:
-        stream.write((header + "-unverified" if len(calls) == 2 else header) + "\\n")
+        stream.write((calls[0] if len(calls) == 2 else header) + "\\n")
     return LLMResult(ok=True, provider="test")
 
 compile.run_compile_with_fallback = model

@@ -23,7 +23,6 @@ import asyncio
 import hashlib
 import re
 import sys
-from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
 from uuid import uuid4
@@ -295,17 +294,13 @@ def _verified_completed_prefix(
         rf"\(topic (\d+)/(\d+), [0-9a-f]{{32}}\)$"
     )
     lines = log_text.splitlines()
-    line_counts = Counter(lines)
     trusted = []
     previous_position = -1
     for index, entry in enumerate(completed):
         if not isinstance(entry, dict):
             break
         header = entry.get("header")
-        if (
-            not isinstance(header, str)
-            or line_counts[header] != 1
-        ):
+        if not isinstance(header, str) or header not in lines:
             break
         position = lines.index(header)
         match = header_pattern.fullmatch(header)
