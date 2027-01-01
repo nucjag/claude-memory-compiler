@@ -309,6 +309,18 @@ search results separately from the union of topic searches. Historical edits
 are a proxy for relevance. These scores do not measure answer accuracy or
 whether the compiler preserved every decision.
 
+### Checking retained knowledge
+
+Use a versioned set of cases and a local Git checkout containing the referenced
+source revisions. From the compiler directory, run
+`uv run --locked --inexact python scripts/benchmark.py --quality "$CASES" --source-repo "$REPO"`.
+Use absolute paths for both inputs. Add `--case s39-time` to inspect the time
+comparison in the factory's sample set. The command reads existing evidence
+without compiling logs or asking a model. Save stdout as JSON to compare runs.
+A completed check can report losses and still exit successfully. Inspect each
+case for unavailable evidence before interpreting the totals. Human judgments
+about meaning apply only to the cited publications.
+
 ## Technical Reference
 
 See **[AGENTS.md](AGENTS.md)** for the complete technical reference: article formats, hook architecture, script internals, cross-platform details, costs, and customization options. AGENTS.md is designed to give an AI agent everything it needs to understand, modify, or rebuild the system.

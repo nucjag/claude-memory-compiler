@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Check retained knowledge against versioned evidence with `benchmark.py --quality`.
+  Historical retrieval reports include per-day passes and article matches.
+
 - Share BM25, linked-page retrieval, section-level BGE-M3 and optional local
   reranking across questions and compilation. Split multi-topic days into
   bounded sequential passes and record progress for retries.

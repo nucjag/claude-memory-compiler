@@ -38,6 +38,14 @@ class Case:
     query: str
     expected: frozenset[Path]
     snapshot: str | None = None
+    day: str | None = None
+
+
+def _repo_path(name: str) -> Path:
+    path = Path(name)
+    if path.is_absolute() or ".." in path.parts or "\\" in name or "\0" in name:
+        raise ValueError("Evidence paths must be relative to the source repository")
+    return path
 
 
 def _article_path(name: str) -> Path:
@@ -238,7 +246,7 @@ def history_cases(repo: Path, revision: str, limit: int) -> tuple[list[Case], Co
             if not expected:
                 rejected["no_existing_article_added_reference"] += 1
                 continue
-            result.append(Case(query, expected, parent))
+            result.append(Case(query, expected, parent, name))
             if len(result) == limit:
                 return result, rejected
     return result, rejected
@@ -287,6 +295,8 @@ def _result(cases: list[Case], history: Path | None = None) -> dict:
     def ranked(query: str) -> list[Path]:
         return [path.relative_to(config.KNOWLEDGE_DIR) for path in retrieval.search(query, n=8)]
 
+    daily = []
+
     def score(case: Case) -> None:
         results = ranked(case.query)
         positions = [index for index, result in enumerate(results, 1) if result in case.expected]
@@ -299,13 +309,23 @@ def _result(cases: list[Case], history: Path | None = None) -> dict:
         totals["expected_articles"] += len(case.expected)
         if history is not None:
             found = set()
-            for topic in split_topics(case.query):
+            topics = split_topics(case.query)
+            for topic in topics:
                 found.update(results if topic == case.query else ranked(topic))
                 totals["topic_queries"] += 1
             matched = len(found & case.expected)
             totals["union_matched_articles"] += matched
             totals["union_hit_days"] += bool(matched)
             totals["union_recall@8"] += matched / len(case.expected)
+            daily.append(
+                {
+                    "day": case.day,
+                    "passes": len(topics),
+                    "matched_articles": len(set(results) & case.expected),
+                    "topic_matched_articles": matched,
+                    "expected_articles": len(case.expected),
+                }
+            )
 
     if history is None:
         for case in cases:
@@ -335,6 +355,206 @@ def _result(cases: list[Case], history: Path | None = None) -> dict:
     return {
         **result,
         **{metric: round(totals[metric] / count, 6) for metric in metrics},
+        **({"daily": daily} if history is not None else {}),
+    }
+
+
+def load_quality(path: Path) -> dict:
+    with path.open(encoding="utf-8-sig") as stream:
+        data = json.load(stream)
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise ValueError("Quality dataset must have version 1")
+    revision = data.get("source_revision")
+    cases = data.get("cases")
+    if not isinstance(revision, str) or not revision or not isinstance(cases, list) or not cases:
+        raise ValueError("Quality dataset needs a source revision and cases")
+    seen = set()
+    for case in cases:
+        if not isinstance(case, dict) or not isinstance(case.get("id"), str):
+            raise TypeError("Every quality case needs an id")
+        if case["id"] in seen:
+            raise ValueError("Quality case ids must be unique")
+        seen.add(case["id"])
+        files = case.get("files")
+        evidence = case.get("evidence")
+        checks = case.get("checks")
+        if not isinstance(files, dict) or not isinstance(evidence, list) or not isinstance(checks, list):
+            raise TypeError(f"Invalid quality case {case['id']}")
+        if not files or not evidence or not checks:
+            raise ValueError(f"Quality case {case['id']} must include files, evidence and checks")
+        if not isinstance(case.get("source_revision", revision), str):
+            raise TypeError(f"Invalid source revision in quality case {case['id']}")
+        for name, record in files.items():
+            _repo_path(name)
+            if (
+                not isinstance(record, dict)
+                or not isinstance(record.get("sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", record["sha256"])
+            ):
+                raise ValueError(f"Invalid pinned file in quality case {case['id']}")
+        evidence_ids = set()
+        for item in evidence:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("id"), str)
+                or item["id"] in evidence_ids
+                or item.get("file") not in files
+                or item.get("kind") not in {"source", "publication"}
+                or not isinstance(item.get("text"), str)
+                or not item["text"]
+            ):
+                raise ValueError(f"Invalid evidence in quality case {case['id']}")
+            evidence_ids.add(item["id"])
+        for check in checks:
+            if (
+                not isinstance(check, dict)
+                or not isinstance(check.get("id"), str)
+                or not isinstance(check.get("category"), str)
+                or not check["category"]
+                or not isinstance(check.get("source_evidence"), list)
+                or not check["source_evidence"]
+                or check.get("assessment") not in {"explicitly_preserved", "partial", "missing"}
+                or not isinstance(check.get("publication_checks"), list)
+                or not check["publication_checks"]
+                or not isinstance(check.get("rationale"), str)
+            ):
+                raise ValueError(f"Invalid check in quality case {case['id']}")
+            if not set(check["source_evidence"]) <= evidence_ids:
+                raise ValueError(f"Unknown source evidence in quality case {case['id']}")
+            for rule in check["publication_checks"]:
+                if (
+                    not isinstance(rule, dict)
+                    or not isinstance(rule.get("id"), str)
+                or not isinstance(rule.get("file"), str)
+                or rule["file"] not in files
+                or not isinstance(rule.get("text"), str)
+                or not rule["text"]
+                    or not isinstance(rule.get("present"), bool)
+                ):
+                    raise ValueError(f"Invalid publication check in quality case {case['id']}")
+                scope_id = rule.get("within_evidence")
+                if scope_id is not None:
+                    scope_item = next(
+                        (item for item in evidence if item["id"] == scope_id), None
+                    )
+                    if (
+                        not isinstance(scope_id, str)
+                        or scope_item is None
+                        or scope_item["kind"] != "publication"
+                        or scope_item["file"] != rule["file"]
+                    ):
+                        raise ValueError(f"Invalid publication scope in quality case {case['id']}")
+    return data
+
+
+def _quality_result(data: dict, repo: Path, case_id: str | None = None) -> dict:
+    selected = [case for case in data["cases"] if case_id is None or case["id"] == case_id]
+    if not selected:
+        raise ValueError(f"Unknown quality case: {case_id}")
+    reports = []
+    counts = Counter()
+    category_counts = {}
+    revisions = set()
+    for case in selected:
+        revision = case.get("source_revision", data["source_revision"])
+        actual_revision = _git(
+            repo, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"
+        ).decode().strip()
+        if actual_revision != revision:
+            raise ValueError(f"Quality case source revision did not resolve: {case['id']}")
+        revisions.add(revision)
+        payloads = {}
+        for name, record in case["files"].items():
+            payload = _blob(repo, revision, _repo_path(name))
+            if payload is None:
+                raise ValueError(f"Pinned evidence file is missing: {name}")
+            digest = hashlib.sha256(payload).hexdigest()
+            if digest != record["sha256"]:
+                raise ValueError(f"Pinned evidence file changed: {name}")
+            try:
+                payloads[name] = payload.decode("utf-8")
+            except UnicodeError as exc:
+                raise ValueError(f"Evidence file is not UTF-8: {name}") from exc
+        evidence_ok = {}
+        evidence_paths = {}
+        evidence_kinds = {}
+        for item in case["evidence"]:
+            name = item["file"]
+            evidence_ok[item["id"]] = item["text"] in payloads[name]
+            evidence_paths[item["id"]] = name
+            evidence_kinds[item["id"]] = item["kind"]
+            if not evidence_ok[item["id"]]:
+                raise ValueError(f"Pinned evidence excerpt is missing: {case['id']}/{item['id']}")
+        if any(
+            evidence_kinds[item_id] != "source"
+            for check in case["checks"]
+            for item_id in check["source_evidence"]
+        ):
+            raise ValueError(f"Quality case {case['id']} cites publication text as source evidence")
+        check_reports = []
+        for check in case["checks"]:
+            rules = []
+            for rule in check["publication_checks"]:
+                scope_id = rule.get("within_evidence")
+                scope = (
+                    next(item for item in case["evidence"] if item["id"] == scope_id)["text"]
+                    if scope_id is not None
+                    else payloads[rule["file"]]
+                )
+                actual = rule["text"] in scope
+                expectation_met = actual is rule["present"]
+                rules.append(
+                    {
+                        "id": rule["id"],
+                        "expected_present": rule["present"],
+                        "actual_present": actual,
+                        "expectation_met": expectation_met,
+                        "file": rule["file"],
+                    }
+                )
+                counts["expectation_checks"] += 1
+                counts["expectations_met"] += expectation_met
+                category = check["category"]
+                category_counts.setdefault(category, Counter())
+                category_counts[category]["total"] += 1
+                category_counts[category]["expectations_met"] += expectation_met
+            expectations_met = all(rule["expectation_met"] for rule in rules)
+            counts["findings"] += 1
+            counts[f"assessment:{check['assessment']}"] += 1
+            check_reports.append(
+                {
+                    "id": check["id"],
+                    "assessment": check["assessment"],
+                    "rationale": check["rationale"],
+                    "source_evidence": [
+                        {"id": item_id, "file": evidence_paths[item_id]}
+                        for item_id in check["source_evidence"]
+                    ],
+                    "publication_checks": rules,
+                    "expectations_met": expectations_met,
+                }
+            )
+        reports.append({"id": case["id"], "source_revision": revision, "checks": check_reports})
+    return {
+        "mode": "quality",
+        "dataset_version": data["version"],
+        "source_revisions": sorted(revisions),
+        "cases": len(reports),
+        "findings": counts["findings"],
+        "assessments": {
+            assessment: counts[f"assessment:{assessment}"]
+            for assessment in ("explicitly_preserved", "partial", "missing")
+        },
+        "expectation_checks": counts["expectation_checks"],
+        "expectations_met": counts["expectations_met"],
+        "categories": {
+            category: {
+                "expectations_met": values["expectations_met"],
+                "total": values["total"],
+            }
+            for category, values in sorted(category_counts.items())
+        },
+        "results": reports,
     }
 
 
@@ -348,16 +568,29 @@ def main() -> int:
     mode.add_argument(
         "--warm", action="store_true", help="Warm the section cache for the configured wiki"
     )
+    mode.add_argument("--quality", type=Path, help="Pinned source/publication evidence dataset")
     parser.add_argument("--revision", default="HEAD", help="Starting revision for history mode")
     parser.add_argument("--limit", type=int, default=15, help="Maximum historical cases")
+    parser.add_argument("--source-repo", type=Path, help="Git repository for pinned quality evidence")
+    parser.add_argument("--case", help="Run one quality case")
     args = parser.parse_args()
+    if args.quality is not None and args.source_repo is None:
+        parser.error("--quality requires --source-repo")
+    if args.quality is None and args.case is not None:
+        parser.error("--case requires --quality")
     if args.limit <= 0:
         parser.error("--limit must be positive")
 
     try:
+        start = perf_counter()
+        if args.quality is not None:
+            data = load_quality(args.quality)
+            report = _quality_result(data, args.source_repo, args.case)
+            print(json.dumps(report, sort_keys=True))
+            return 0
+
         from local_bge import load_encoder
 
-        start = perf_counter()
         semantic = os.environ.get("CLAUDE_WIKI_SEMANTIC") != "0"
         strict_rerank = not args.warm and os.environ.get("CLAUDE_WIKI_RERANK") == "1"
         if strict_rerank:
@@ -401,7 +634,7 @@ def main() -> int:
     except subprocess.CalledProcessError:
         print("Cannot read the requested Git history or snapshot", file=sys.stderr)
         return 1
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
         print(f"Benchmark failed: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(report, sort_keys=True))

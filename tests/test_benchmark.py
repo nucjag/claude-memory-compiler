@@ -96,7 +96,7 @@ def test_historical_cases_only_use_existing_articles(benchmark, tmp_path, monkey
     git("add", ".")
     git("commit", "-m", "Compile")
     cases, _ = benchmark.history_cases(repo, "HEAD", 15)
-    assert cases == [benchmark.Case(text, frozenset({Path("old.md")}), parent)]
+    assert cases == [benchmark.Case(text, frozenset({Path("old.md")}), parent, day)]
 
     def search(query, n):
         assert n == 8
@@ -112,8 +112,141 @@ def test_historical_cases_only_use_existing_articles(benchmark, tmp_path, monkey
     assert metrics["union_matched_articles"] == metrics["union_recall@8"] == 1
     assert metrics["union_hit_days"] == 1
     assert metrics["topic_queries"] == 2
+    assert metrics["daily"] == [
+        {
+            "day": day,
+            "passes": 2,
+            "matched_articles": 0,
+            "topic_matched_articles": 1,
+            "expected_articles": 1,
+        }
+    ]
     assert old.read_text() == reference
     assert not git("status", "--porcelain").stdout
+
+
+def test_quality_benchmark_detects_false_approval_against_pinned_sources(
+    benchmark, tmp_path, monkeypatch, capsys
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    git("init")
+    git("config", "user.name", "Wiki test")
+    git("config", "user.email", "wiki@example.test")
+    source = repo / "source.md"
+    publication = repo / "publication.md"
+    source.write_text("The proposal is pending until the owner chooses.", encoding="utf-8")
+    publication.write_text(
+        "The proposal remains pending.\n\nOther topic: The owner approved the proposal.",
+        encoding="utf-8",
+    )
+
+    def write_dataset(published_excerpt):
+        git("add", ".")
+        git("commit", "-m", "Evidence snapshot")
+        revision = git("rev-parse", "HEAD").stdout.decode().strip()
+        files = {}
+        for path in (source, publication):
+            content = git("show", f"{revision}:{path.name}").stdout
+            files[path.name] = {"sha256": hashlib.sha256(content).hexdigest()}
+        data = {
+            "version": 1,
+            "source_revision": revision,
+            "cases": [
+                {
+                    "id": "pending-decision",
+                    "files": files,
+                    "evidence": [
+                        {
+                            "id": "owner-status",
+                            "kind": "source",
+                            "file": "source.md",
+                            "text": "The proposal is pending until the owner chooses.",
+                        },
+                        {
+                            "id": "published-status",
+                            "kind": "publication",
+                            "file": "publication.md",
+                            "text": published_excerpt,
+                        },
+                    ],
+                    "checks": [
+                        {
+                            "id": "pending-not-approved",
+                            "category": "decision_status",
+                            "assessment": "explicitly_preserved",
+                            "source_evidence": ["owner-status"],
+                            "publication_checks": [
+                                {
+                                    "id": "pending-status",
+                                    "file": "publication.md",
+                                    "text": "The proposal remains pending.",
+                                    "within_evidence": "published-status",
+                                    "present": True,
+                                },
+                                {
+                                    "id": "false-approval-absent",
+                                    "file": "publication.md",
+                                    "text": "The owner approved the proposal.",
+                                    "within_evidence": "published-status",
+                                    "present": False,
+                                },
+                            ],
+                            "rationale": "The publication preserves the pending status without inventing approval.",
+                        },
+                        {
+                            "id": "completion-is-missing",
+                            "category": "missing_knowledge",
+                            "assessment": "missing",
+                            "source_evidence": ["owner-status"],
+                            "publication_checks": [
+                                {
+                                    "id": "completion-claim-absent",
+                                    "file": "publication.md",
+                                    "text": "The work is complete.",
+                                    "present": False,
+                                }
+                            ],
+                            "rationale": "The source has no completion result to preserve.",
+                        }
+                    ],
+                }
+            ],
+        }
+        path = tmp_path / "quality.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    data_path = write_dataset("The proposal remains pending.")
+    monkeypatch.setattr(
+        "sys.argv", ["benchmark.py", "--quality", str(data_path), "--source-repo", str(repo)]
+    )
+    assert benchmark.main() == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["categories"] == {
+        "decision_status": {"expectations_met": 2, "total": 2},
+        "missing_knowledge": {"expectations_met": 1, "total": 1},
+    }
+    assert report["assessments"]["explicitly_preserved"] == 1
+    assert report["assessments"]["missing"] == 1
+
+    publication.write_text(
+        "The proposal remains pending. The owner approved the proposal.", encoding="utf-8"
+    )
+    data_path = write_dataset("The proposal remains pending. The owner approved the proposal.")
+    monkeypatch.setattr(
+        "sys.argv", ["benchmark.py", "--quality", str(data_path), "--source-repo", str(repo)]
+    )
+    assert benchmark.main() == 0
+    report = json.loads(capsys.readouterr().out)
+    checks = report["results"][0]["checks"][0]["publication_checks"]
+    assert checks[1]["id"] == "false-approval-absent"
+    assert checks[1]["actual_present"] is True
+    assert checks[1]["expectation_met"] is False
 
 
 def test_explicit_reranker_rejects_missing_model(benchmark, tmp_path, monkeypatch, capsys):
